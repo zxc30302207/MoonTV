@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getVerifiedAuthInfo } from '@/lib/auth-server';
 import { readBoundedText } from '@/lib/bounded-response';
+import { createDanmakuProxyResponse } from '@/lib/danmaku-proxy-response';
 import {
   buildDanmakuUpstreamHeaders,
   buildDanmakuUpstreamUrl,
@@ -78,7 +79,10 @@ async function proxyDanmakuRequest(
       }
     );
 
-    return await proxyResponse(response);
+    return await createDanmakuProxyResponse(
+      response,
+      getResponseFormat(requestUrl, upstreamPath)
+    );
   } catch (error) {
     return NextResponse.json(
       {
@@ -117,14 +121,15 @@ function pickProxyHeaders(request: NextRequest): HeadersInit {
   return headers;
 }
 
-async function proxyResponse(response: Response) {
-  const body = await readBoundedText(response, 16 * 1024 * 1024);
-  return new NextResponse(body, {
-    status: response.status,
-    headers: {
-      'Cache-Control': 'no-store',
-      'Content-Type':
-        response.headers.get('content-type') || 'application/octet-stream',
-    },
-  });
+function getResponseFormat(
+  requestUrl: URL,
+  upstreamPath: string
+): 'json' | 'xml' {
+  if (
+    upstreamPath.startsWith('/api/v2/comment/') &&
+    requestUrl.searchParams.get('format') !== 'json'
+  ) {
+    return 'xml';
+  }
+  return 'json';
 }
