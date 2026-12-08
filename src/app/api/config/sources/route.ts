@@ -8,8 +8,16 @@ export const runtime = 'nodejs';
 export async function GET(request: NextRequest) {
   try {
     const auth = await getVerifiedAuthInfo(request);
-    const username = auth?.username;
-    const sites = await getAvailableApiSites(username);
+    if (!auth) {
+      return NextResponse.json(
+        { error: 'Unauthorized' },
+        {
+          status: 401,
+          headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
+        }
+      );
+    }
+    const sites = await getAvailableApiSites(auth.username);
     return NextResponse.json(sites, {
       headers: {
         'Cache-Control': 'private, no-store',

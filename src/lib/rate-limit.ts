@@ -22,6 +22,7 @@ export type RateLimitResult = {
 
 const buckets = new Map<string, Bucket>();
 const CLEANUP_INTERVAL_MS = 60_000;
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 let lastCleanup = 0;
 
 function cleanupExpiredBuckets(now: number) {
@@ -41,7 +42,7 @@ export function getClientIp(request: { headers: Headers }): string {
     process.env.VERCEL === '1'
       ? 'x-vercel-forwarded-for'
       : process.env.RATE_LIMIT_TRUSTED_IP_HEADER;
-  if (!header) return 'unknown';
+  if (!header || !HEADER_NAME_PATTERN.test(header)) return 'unknown';
   const raw = request.headers.get(header)?.trim() || '';
   if (!isIP(raw) || raw.includes('%')) return 'unknown'; // Never select a spoofable entry from a list.
   return isIP(raw) === 6
@@ -52,11 +53,23 @@ export function getClientIp(request: { headers: Headers }): string {
 const SCOPES: Record<string, number> = {
   login: 10,
   register: 5,
+  'douban-comments': 60,
   'image-proxy': 300,
   'm3u8-parse': 60,
   'm3u8-proxy': 1200,
   'm3u8-filter': 60,
+  'search-ws': 30,
 };
+
+function unavailableResult(config: RateLimitConfig): RateLimitResult {
+  return {
+    allowed: false,
+    remaining: 0,
+    limit: config.limit,
+    resetAt: Date.now() + 30_000,
+    unavailable: true,
+  };
+}
 
 // Supabase deployments must never fall back to a per-instance allowance.
 export async function rateLimit(
@@ -66,13 +79,6 @@ export async function rateLimit(
   if (process.env.NEXT_PUBLIC_STORAGE_TYPE !== 'supabase') {
     return localRateLimit(key, config);
   }
-  const unavailable = (): RateLimitResult => ({
-    allowed: false,
-    remaining: 0,
-    limit: config.limit,
-    resetAt: Date.now() + 30_000,
-    unavailable: true,
-  });
   const scope = config.prefix || '';
   const url = process.env.SUPABASE_URL;
   const secret =
@@ -85,7 +91,7 @@ export async function rateLimit(
     SCOPES[scope] !== config.limit ||
     config.windowMs !== 60_000
   ) {
-    return unavailable();
+    return unavailableResult(config);
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 3000);
@@ -107,7 +113,7 @@ export async function rateLimit(
         signal: controller.signal,
       }
     );
-    if (!response.ok) return unavailable();
+    if (!response.ok) return unavailableResult(config);
     const data = await response.json();
     if (
       typeof data?.allowed !== 'boolean' ||
@@ -117,7 +123,7 @@ export async function rateLimit(
       data.limit !== config.limit ||
       !Number.isSafeInteger(data.reset_at_ms)
     ) {
-      return unavailable();
+      return unavailableResult(config);
     }
     return {
       allowed: data.allowed,
@@ -127,10 +133,23 @@ export async function rateLimit(
     };
   } catch {
     // No retry: a lost response may already have consumed a token.
-    return unavailable();
+    return unavailableResult(config);
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// Authentication limits must never collapse missing ingress identity into a
+// low-capacity bucket shared by every client. Identified requests retain the
+// existing per-client limiter; unidentified requests fail closed before a
+// local or shared counter is consumed.
+export async function rateLimitTrustedClient(
+  request: { headers: Headers },
+  config: RateLimitConfig
+): Promise<RateLimitResult> {
+  const clientIp = getClientIp(request);
+  if (clientIp === 'unknown') return unavailableResult(config);
+  return rateLimit(clientIp, config);
 }
 
 function localRateLimit(key: string, config: RateLimitConfig): RateLimitResult {

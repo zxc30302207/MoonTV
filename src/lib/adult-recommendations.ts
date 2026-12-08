@@ -1,5 +1,6 @@
 import { ADULT_SOURCE_KEYS, API_CONFIG, ApiSite } from '@/lib/config';
 import { SearchResult } from '@/lib/types';
+import { safeFetch } from '@/lib/url-safety';
 import { cleanHtmlTags } from '@/lib/utils';
 
 type AdultVodItem = {
@@ -33,8 +34,6 @@ type AdultSourceResult = {
   hasMore: boolean;
 };
 
-type Fetcher = typeof fetch;
-
 type AdultRecommendationOptions = {
   page: number;
   limit: number;
@@ -55,8 +54,7 @@ export function toAdultSourceOptions(apiSites: ApiSite[]): AdultSourceOption[] {
 
 export async function fetchAdultRecommendations(
   apiSites: ApiSite[],
-  options: AdultRecommendationOptions,
-  fetcher: Fetcher = fetch
+  options: AdultRecommendationOptions
 ): Promise<{ list: SearchResult[]; hasMore: boolean }> {
   const orderedSites = options.rotationSeed
     ? orderByDailySeed(apiSites, options.rotationSeed)
@@ -72,14 +70,14 @@ export async function fetchAdultRecommendations(
             options.dailyPageWindow
           )
         : options.page;
-      let result = await fetchAdultSourcePage(site, preferredPage, fetcher);
+      let result = await fetchAdultSourcePage(site, preferredPage);
 
       if (
         options.rotationSeed &&
         preferredPage !== options.page &&
         result.items.length === 0
       ) {
-        result = await fetchAdultSourcePage(site, options.page, fetcher);
+        result = await fetchAdultSourcePage(site, options.page);
       }
 
       return result;
@@ -136,10 +134,9 @@ export function getDailyAdultPage(
 
 async function fetchAdultSourcePage(
   site: ApiSite,
-  page: number,
-  fetcher: Fetcher
+  page: number
 ): Promise<AdultSourceResult & { siteKey: string }> {
-  const response = await fetcher(buildAdultListUrl(site.api, page), {
+  const response = await safeFetch(buildAdultListUrl(site.api, page), {
     headers: API_CONFIG.search.headers,
     signal: createTimeoutSignal(10000),
   });

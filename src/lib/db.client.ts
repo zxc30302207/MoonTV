@@ -14,7 +14,11 @@
  * 如後續需要在客戶端讀取收藏等其它數據，可按同樣方式在此文件中補充實現。
  */
 
-import { getCachedAuthInfo, refreshAuthInfo } from './auth-client';
+import {
+  clearPrivateClientState,
+  getCachedAuthInfo,
+  refreshAuthInfo,
+} from './auth-client';
 import {
   discardNamespaceConflict,
   hasNamespaceSnapshot,
@@ -607,6 +611,7 @@ async function fetchWithAuth(
       } catch (error) {
         console.error('注銷請求失敗:', error);
       }
+      await clearPrivateClientState();
       const currentUrl = window.location.pathname + window.location.search;
       const loginUrl = new URL('/login', window.location.origin);
       loginUrl.searchParams.set('redirect', currentUrl);

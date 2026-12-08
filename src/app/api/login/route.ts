@@ -6,8 +6,8 @@ import {
   isUserSessionCurrent,
 } from '@/lib/auth-server';
 import { getConfig } from '@/lib/config';
+import { enforceCredentialRateLimit } from '@/lib/credential-rate-limit';
 import { getStorage } from '@/lib/db';
-import { getClientIp, getRateLimitHeaders, rateLimit } from '@/lib/rate-limit';
 import { normalizeUsername } from '@/lib/username';
 
 export const runtime = 'nodejs';
@@ -72,31 +72,17 @@ async function generateAuthCookie(
 
 export async function POST(req: NextRequest) {
   try {
-    const rateLimitResult = await rateLimit(getClientIp(req), {
-      limit: 10,
-      windowMs: 60_000,
-      prefix: 'login',
-    });
-    if (!rateLimitResult.allowed) {
-      return NextResponse.json(
-        {
-          error: rateLimitResult.unavailable
-            ? '服務暫時無法使用，請稍後再試'
-            : '請求過於頻繁，請稍後再試',
-        },
-        {
-          status: rateLimitResult.unavailable ? 503 : 429,
-          headers: getRateLimitHeaders(rateLimitResult),
-        }
-      );
+    const localPassword =
+      STORAGE_TYPE === 'localstorage' ? process.env.PASSWORD : undefined;
+    if (STORAGE_TYPE !== 'localstorage' || localPassword) {
+      const rateLimitResponse = await enforceCredentialRateLimit(req);
+      if (rateLimitResponse) return rateLimitResponse;
     }
 
     // 本地 / localStorage 模式——僅校驗固定密碼
     if (STORAGE_TYPE === 'localstorage') {
-      const envPassword = process.env.PASSWORD;
-
       // 未配置 PASSWORD 時直接放行
-      if (!envPassword) {
+      if (!localPassword) {
         const response = NextResponse.json({ ok: true });
 
         // 清除可能存在的認證cookie
@@ -110,7 +96,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: '密碼不能為空' }, { status: 400 });
       }
 
-      if (password !== envPassword) {
+      if (password !== localPassword) {
         return NextResponse.json(
           { ok: false, error: '密碼錯誤' },
           { status: 401 }

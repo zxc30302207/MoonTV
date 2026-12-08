@@ -4,6 +4,11 @@ import {
   getCachedAuthInfo,
   refreshAuthInfo,
 } from './auth-client';
+import {
+  DOWNLOAD_STORAGE_OWNER_KEY,
+  downloadTasksKey,
+  getDownloadOwnerNamespace,
+} from './download-storage';
 
 const mockStop = jest.fn(async (): Promise<void> => undefined);
 const mockClear = jest.fn(async (): Promise<void> => undefined);
@@ -67,10 +72,40 @@ describe('private session cleanup', () => {
     await cleanup;
     expect(mockClear).toHaveBeenCalledTimes(1);
   });
+  it('clears the prior principal before caching a replacement account', async () => {
+    const aliceNamespace = getDownloadOwnerNamespace({ username: 'alice' });
+    if (!aliceNamespace) throw new Error('Expected a test owner namespace');
+    sessionStorage.setItem(
+      'moontv_auth_cache',
+      JSON.stringify({ username: 'alice', role: 'user' })
+    );
+    localStorage.setItem(DOWNLOAD_STORAGE_OWNER_KEY, aliceNamespace);
+    localStorage.setItem(
+      downloadTasksKey(aliceNamespace),
+      '[{"title":"Alice private title"}]'
+    );
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      json: async () => ({ user: { username: 'bob', role: 'user' } }),
+    })) as jest.Mock;
+
+    await expect(refreshAuthInfo()).resolves.toEqual({
+      username: 'bob',
+      role: 'user',
+    });
+
+    expect(localStorage.getItem(DOWNLOAD_STORAGE_OWNER_KEY)).toBeNull();
+    expect(localStorage.getItem(downloadTasksKey(aliceNamespace))).toBeNull();
+    expect(getCachedAuthInfo()?.username).toBe('bob');
+  });
   it('clears private viewing state while retaining display preferences', async () => {
+    const aliceNamespace = getDownloadOwnerNamespace({ username: 'alice' });
+    if (!aliceNamespace) throw new Error('Expected a test owner namespace');
     localStorage.setItem('moontv_cache_alice_followings', '{}');
     localStorage.setItem('danmakuSource:movie', '{}');
     localStorage.setItem('downloadTaskStates', '{}');
+    localStorage.setItem(DOWNLOAD_STORAGE_OWNER_KEY, aliceNamespace);
+    localStorage.setItem(downloadTasksKey(aliceNamespace), '[]');
     localStorage.setItem('danmaku_settings', '{"fontSize":25}');
     localStorage.setItem('video_cache_settings', '{"enabled":false}');
     const event = jest.fn();
@@ -79,6 +114,8 @@ describe('private session cleanup', () => {
     expect(localStorage.getItem('moontv_cache_alice_followings')).toBeNull();
     expect(localStorage.getItem('danmakuSource:movie')).toBeNull();
     expect(localStorage.getItem('downloadTaskStates')).toBeNull();
+    expect(localStorage.getItem(DOWNLOAD_STORAGE_OWNER_KEY)).toBeNull();
+    expect(localStorage.getItem(downloadTasksKey(aliceNamespace))).toBeNull();
     expect(localStorage.getItem('danmaku_settings')).not.toBeNull();
     expect(localStorage.getItem('video_cache_settings')).not.toBeNull();
     expect(event).toHaveBeenCalledTimes(1);

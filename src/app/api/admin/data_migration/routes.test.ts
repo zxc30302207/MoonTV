@@ -194,6 +194,14 @@ describe('owner-only migration routes', () => {
     expect(text).toContain('"type":"done"');
     expect(mockDb.restoreAllData).toHaveBeenCalledWith([
       { key: 'admin:config', value: config },
+      {
+        key: 'watch-room:state:v1',
+        value: {
+          revision: 0,
+          rooms: [],
+          lifecycle: expect.stringMatching(/^[0-9a-f-]{36}$/),
+        },
+      },
     ]);
   });
 });

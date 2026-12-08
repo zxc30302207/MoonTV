@@ -8,6 +8,7 @@ import {
   getDanmakuUpstreamBaseUrl,
   getDanmakuUpstreamConfigError,
 } from '@/lib/danmaku.server';
+import { createDanmakuProxyResponse } from '@/lib/danmaku-proxy-response';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -66,7 +67,7 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    return await proxyResponse(response, 'application/json');
+    return await createDanmakuProxyResponse(response, 'json');
   } catch (error) {
     return NextResponse.json(
       {
@@ -92,20 +93,4 @@ function createTimeoutSignal(timeoutMs: number): AbortSignal {
   const controller = new AbortController();
   setTimeout(() => controller.abort(), timeoutMs);
   return controller.signal;
-}
-
-async function proxyResponse(response: Response, fallbackContentType: string) {
-  const body = await readBoundedText(
-    response,
-    16 * 1024 * 1024,
-    REQUEST_TIMEOUT_MS
-  );
-  return new NextResponse(body, {
-    status: response.status,
-    headers: {
-      'Cache-Control': 'no-store',
-      'Content-Type':
-        response.headers.get('content-type') || fallbackContentType,
-    },
-  });
 }

@@ -22,6 +22,18 @@ jest.mock('../SegmentViewer', () => ({
   __esModule: true,
   default: () => null,
 }));
+jest.mock('@/lib/auth-client', () => ({
+  refreshAuthInfo: jest.fn(async () => ({ username: 'alice', role: 'user' })),
+}));
+jest.mock('@/lib/download-storage', () => ({
+  DOWNLOAD_STORAGE_OWNER_KEY: 'moontv_download_owner',
+  prepareDownloadStorage: jest.fn(async () => 'alice-scope'),
+  readDownloadTasks: jest.fn(() => localStorage.getItem('downloadTasks')),
+  writeDownloadTasks: jest.fn((_namespace: string, value: string) => {
+    localStorage.setItem('downloadTasks', value);
+    return true;
+  }),
+}));
 jest.mock('@/lib/download-persistence', () => ({
   restoreDownloadProgress: jest.fn(async () => 0),
   clearDownloadState: jest.fn(),
@@ -70,6 +82,18 @@ function add(title: string) {
   );
 }
 
+async function renderReady() {
+  const onReady = jest.fn();
+  render(
+    <DownloadManager
+      isOpen
+      onClose={() => undefined}
+      onReady={onReady}
+    />
+  );
+  await waitFor(() => expect(onReady).toHaveBeenCalled());
+}
+
 describe('batch download interruptions', () => {
   const finish: Array<() => void> = [];
   beforeEach(() => {
@@ -89,7 +113,7 @@ describe('batch download interruptions', () => {
       );
   });
   it('saves serializable config without parsed buffers or live controllers', async () => {
-    render(<DownloadManager isOpen onClose={() => undefined} />);
+    await renderReady();
     act(() => {
       add('one');
     });
@@ -102,7 +126,7 @@ describe('batch download interruptions', () => {
     expect(saved.config.maxRetries).toBe(3);
   });
   it('Start All does not replace the controller of an already queued task', async () => {
-    render(<DownloadManager isOpen onClose={() => undefined} />);
+    await renderReady();
     act(() => {
       add('one');
       add('two');
@@ -148,7 +172,7 @@ describe('batch download interruptions', () => {
         },
       ])
     );
-    render(<DownloadManager isOpen onClose={() => undefined} />);
+    await renderReady();
     fireEvent.click(await screen.findByTitle('開始/繼續'));
     await waitFor(() => expect(downloadM3U8Video).toHaveBeenCalledTimes(1));
     expect(parseM3U8).toHaveBeenCalledWith('https://cdn.test/legacy.m3u8');
@@ -158,7 +182,7 @@ describe('batch download interruptions', () => {
     ).toBeInstanceOf(Map);
   });
   it('deleting queued work prevents it from starting later', async () => {
-    render(<DownloadManager isOpen onClose={() => undefined} />);
+    await renderReady();
     act(() => {
       add('one');
       add('two');
@@ -172,5 +196,16 @@ describe('batch download interruptions', () => {
     });
     expect(downloadM3U8Video).toHaveBeenCalledTimes(3);
     expect(screen.queryByText('four')).not.toBeInTheDocument();
+  });
+  it('aborts and hides in-memory tasks on a principal transition', async () => {
+    await renderReady();
+    act(() => add('private-title'));
+    await waitFor(() => expect(downloadM3U8Video).toHaveBeenCalledTimes(1));
+    const signal = jest.mocked(downloadM3U8Video).mock.calls[0][2];
+
+    act(() => window.dispatchEvent(new Event('moontv:logout')));
+
+    expect(signal?.aborted).toBe(true);
+    expect(screen.queryByText('private-title')).not.toBeInTheDocument();
   });
 });

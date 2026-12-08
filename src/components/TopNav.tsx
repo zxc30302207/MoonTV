@@ -22,6 +22,7 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { memo, useEffect, useRef, useState } from 'react';
 
+import { getCachedAuthInfo } from '@/lib/auth-client';
 import { getCustomCategories } from '@/lib/config.client';
 import {
   addSearchHistory,
@@ -30,6 +31,10 @@ import {
   getSearchHistory,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
+import {
+  getDownloadOwnerNamespace,
+  readDownloadTasks,
+} from '@/lib/download-storage';
 import {
   applyNavMenuOrder,
   loadNavMenuOrder,
@@ -80,7 +85,8 @@ const TopNav = ({ activePath }: TopNavProps) => {
   useEffect(() => {
     const updateTaskCount = () => {
       if (typeof window === 'undefined') return;
-      const saved = localStorage.getItem('downloadTasks');
+      const namespace = getDownloadOwnerNamespace(getCachedAuthInfo());
+      const saved = namespace ? readDownloadTasks(namespace) : null;
       if (!saved) {
         setDownloadTaskCount(0);
         return;

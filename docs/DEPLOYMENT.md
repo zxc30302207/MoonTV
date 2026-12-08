@@ -50,6 +50,20 @@ NEXT_PUBLIC_ENABLE_REGISTER=false
 - 修改環境變數後重新部署。已有資料庫設定時，註冊等站點選項也需在 `/admin` 檢查，不能只看環境變數。
 - 可選的 `SUPABASE_KV_TABLE` 用於指定表名，預設 `moontv_kv`。只有已準備對應結構與權限時才調整。
 
+`localstorage` 模式的 TVBox 接口預設關閉。需要使用時，另設一個至少 16 個字符的隨機密碼；不要重用登入用的 `PASSWORD`：
+
+```env
+TVBOX_ENABLED=true
+TVBOX_PASSWORD=REPLACE_WITH_A_SEPARATE_RANDOM_PASSWORD
+```
+
+未同時明確啟用接口並提供合格的獨立密碼時，TVBox 配置不會開放。
+
+### 安全更新上線前檢查
+
+- 自架站若使用密碼登入、註冊或 TVBox，須先設定 `RATE_LIMIT_TRUSTED_IP_HEADER`，並確保反向代理會移除客戶端提供的同名標頭、填入單一可信的客戶端 IP，且客戶端無法繞過代理直連應用。先在測試環境驗證登入與限流，避免更新後回傳 503。
+- 使用 Supabase 時，先在測試環境依序套用共用限流遷移，確認搜尋串流和豆瓣留言各自的配額均可正常使用，再部署應用。不要把測試資料庫遷移直接指向正式環境。
+
 ### 彈幕後端（選用）
 
 使用自架、相容的 `danmu_api`／`misaka` 服務時，在 `/admin` 的彈幕 API 設定填入相容根地址，並確認後端實際支援本站使用的 API 路徑。

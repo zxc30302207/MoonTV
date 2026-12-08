@@ -48,7 +48,8 @@ export function getSearchConcurrency(): number {
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
-  task: (item: T, index: number) => Promise<R>
+  task: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal
 ): Promise<R[]> {
   if (items.length === 0) return [];
 
@@ -62,6 +63,8 @@ export async function mapWithConcurrency<T, R>(
 
   const worker = async () => {
     for (;;) {
+      // Stop before claiming another queued item after request cancellation.
+      if (signal?.aborted) return;
       const index = nextIndex;
       nextIndex += 1;
       if (index >= items.length) return;

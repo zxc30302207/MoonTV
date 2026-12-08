@@ -111,4 +111,34 @@ describe('watch room endpoint boundary', () => {
       expect.anything()
     );
   });
+  it('revalidates the session and source policy before commit', async () => {
+    (getAvailableApiSites as jest.Mock)
+      .mockResolvedValueOnce([{ key: 'normal', name: 'Normal' }])
+      .mockResolvedValueOnce([{ key: 'normal', name: 'Normal' }])
+      .mockResolvedValueOnce([]);
+    (roomTransaction as jest.Mock).mockImplementation(
+      async (action, options) => {
+        const result = await action({});
+        expect(await options.beforeCommit()).toBe(false);
+        return result;
+      }
+    );
+    expect((await run()).status).toBe(200);
+    expect(getVerifiedAuthInfo).toHaveBeenCalledTimes(3);
+    expect(getAvailableApiSites).toHaveBeenCalledTimes(3);
+  });
+  it('rejects a session that is no longer current before commit', async () => {
+    (getVerifiedAuthInfo as jest.Mock)
+      .mockResolvedValueOnce({ username: 'alice' })
+      .mockResolvedValueOnce({ username: 'alice' })
+      .mockResolvedValueOnce(null);
+    (roomTransaction as jest.Mock).mockImplementation(
+      async (action, options) => {
+        await action({});
+        await options.beforeCommit();
+      }
+    );
+    expect((await run()).status).toBe(401);
+    expect(handleRoomAction).toHaveBeenCalledTimes(1);
+  });
 });

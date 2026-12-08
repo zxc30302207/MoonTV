@@ -1,17 +1,103 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getVerifiedAuthInfo } from '@/lib/auth-server';
+import { mapWithConcurrency } from '@/lib/concurrency';
 import {
+  ApiSite,
   canAccessAdultContent,
   getAvailableApiSites,
   getConfig,
 } from '@/lib/config';
-import { searchFromApiStream } from '@/lib/downstream';
+import {
+  searchFromApiStream,
+  SearchPageBudgetExceededError,
+} from '@/lib/downstream';
+import { getRateLimitHeaders, rateLimit } from '@/lib/rate-limit';
 import { SearchResult } from '@/lib/types';
 import { isYellowSearchResult } from '@/lib/yellow';
 import { toSimplified } from '@/lib/zh';
 
 export const runtime = 'nodejs';
+
+const SEARCH_REQUESTS_PER_MINUTE = 30;
+const SEARCH_SOURCE_CONCURRENCY = 6;
+const SEARCH_SOURCE_TIMEOUT_MS = 20_000;
+const SEARCH_REQUEST_TIMEOUT_MS = 60_000;
+const SEARCH_PAGE_BUDGET = 100;
+const MAX_ACTIVE_SEARCH_STREAMS = 12;
+const MAX_ACTIVE_SEARCH_STREAMS_PER_USER = 2;
+
+let activeSearchStreams = 0;
+const activeSearchStreamsByUser = new Map<string, number>();
+
+function acquireSearchStream(username: string): (() => void) | null {
+  const activeForUser = activeSearchStreamsByUser.get(username) ?? 0;
+  if (
+    activeSearchStreams >= MAX_ACTIVE_SEARCH_STREAMS ||
+    activeForUser >= MAX_ACTIVE_SEARCH_STREAMS_PER_USER
+  ) {
+    return null;
+  }
+
+  activeSearchStreams += 1;
+  activeSearchStreamsByUser.set(username, activeForUser + 1);
+  let released = false;
+
+  return () => {
+    if (released) return;
+    released = true;
+    activeSearchStreams -= 1;
+    const remainingForUser =
+      (activeSearchStreamsByUser.get(username) ?? 1) - 1;
+    if (remainingForUser > 0) {
+      activeSearchStreamsByUser.set(username, remainingForUser);
+    } else {
+      activeSearchStreamsByUser.delete(username);
+    }
+  };
+}
+
+function busyResponse() {
+  return NextResponse.json(
+    { error: '搜索請求過多，請稍後再試' },
+    {
+      status: 429,
+      headers: {
+        'Cache-Control': 'private, no-store',
+        'Retry-After': '1',
+      },
+    }
+  );
+}
+
+function nextSearchBatch(
+  generator: AsyncGenerator<SearchResult[], void, unknown>,
+  signal: AbortSignal,
+  sourceName: string
+): Promise<IteratorResult<SearchResult[], void>> {
+  if (signal.aborted) {
+    return Promise.reject(new Error(`${sourceName} timeout`));
+  }
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(new Error(`${sourceName} timeout`));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    void generator.next().then(
+      (result) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(result);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
 
 export async function GET(request: NextRequest) {
   const authInfo = await getVerifiedAuthInfo(request);
@@ -32,88 +118,125 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  const config = await getConfig();
-  const shouldFilterYellow = !canAccessAdultContent(config, authInfo.username);
-  const apiSites = await getAvailableApiSites(authInfo.username);
+  const rateLimitResult = await rateLimit(authInfo.username, {
+    limit: SEARCH_REQUESTS_PER_MINUTE,
+    windowMs: 60_000,
+    prefix: 'search-ws',
+  });
+  if (!rateLimitResult.allowed) {
+    return NextResponse.json(
+      {
+        error: rateLimitResult.unavailable
+          ? '服務暫時無法使用，請稍後再試'
+          : '請求過於頻繁，請稍後再試',
+      },
+      {
+        status: rateLimitResult.unavailable ? 503 : 429,
+        headers: getRateLimitHeaders(rateLimitResult),
+      }
+    );
+  }
 
-  // 共享狀態
+  const releaseSearchStream = acquireSearchStream(authInfo.username);
+  if (!releaseSearchStream) return busyResponse();
+
+  let shouldFilterYellow: boolean;
+  let apiSites: ApiSite[];
+  try {
+    const config = await getConfig();
+    shouldFilterYellow = !canAccessAdultContent(config, authInfo.username);
+    apiSites = await getAvailableApiSites(authInfo.username);
+  } catch (error) {
+    releaseSearchStream();
+    throw error;
+  }
+
   let streamClosed = false;
+  let remainingPages = SEARCH_PAGE_BUDGET;
+  const searchController = new AbortController();
+  const stopSearch = () => {
+    streamClosed = true;
+    if (!searchController.signal.aborted) searchController.abort();
+  };
+  const consumePage = () => {
+    if (searchController.signal.aborted || remainingPages <= 0) return false;
+    remainingPages -= 1;
+    return true;
+  };
 
-  // 創建可讀流
-  const stream = new ReadableStream({
-    async start(controller) {
-      const encoder = new TextEncoder();
+  if (request.signal.aborted) stopSearch();
+  request.signal.addEventListener('abort', stopSearch, { once: true });
+  const requestTimeout = setTimeout(stopSearch, SEARCH_REQUEST_TIMEOUT_MS);
 
-      // 輔助函數：安全地向控制器寫入數據
-      const safeEnqueue = (data: Uint8Array) => {
-        try {
-          if (
-            streamClosed ||
-            (!controller.desiredSize && controller.desiredSize !== 0)
-          ) {
-            // 流已標記為關閉或控制器已關閉
+  let stream: ReadableStream<Uint8Array>;
+  try {
+    stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const encoder = new TextEncoder();
+
+        const safeEnqueue = (data: Uint8Array) => {
+          if (streamClosed || searchController.signal.aborted) return false;
+          try {
+            controller.enqueue(data);
+            return true;
+          } catch {
+            stopSearch();
             return false;
           }
-          controller.enqueue(data);
-          return true;
-        } catch (error) {
-          // 控制器已關閉或出現其他錯誤
-          streamClosed = true;
-          return false;
-        }
-      };
+        };
 
-      // 發送開始事件
-      const startEvent = `data: ${JSON.stringify({
-        type: 'start',
-        query,
-        totalSources: apiSites.length,
-        timestamp: Date.now(),
-      })}\n\n`;
+        let completedSources = 0;
+        const allResults: SearchResult[] = [];
 
-      if (!safeEnqueue(encoder.encode(startEvent))) {
-        return; // 連接已關閉，提前退出
-      }
+        const searchSite = async (site: ApiSite) => {
+          if (searchController.signal.aborted) return;
 
-      // 記錄已完成的源數量
-      let completedSources = 0;
-      const allResults: SearchResult[] = [];
+          const sourceController = new AbortController();
+          const abortSource = () => sourceController.abort();
+          searchController.signal.addEventListener('abort', abortSource, {
+            once: true,
+          });
+          const sourceTimeout = setTimeout(
+            abortSource,
+            SEARCH_SOURCE_TIMEOUT_MS
+          );
 
-      // 為每個源創建搜索 Promise
-      const searchPromises = apiSites.map(async (site) => {
-        try {
-          // 添加超時控制
-          const searchPromise = Promise.race([
-            searchFromApiStream(site, queryForSearch),
-            new Promise((_, reject) =>
-              setTimeout(() => reject(new Error(`${site.name} timeout`)), 20000)
-            ),
-          ]);
-
-          const resultsGenerator = (await searchPromise) as AsyncGenerator<
-            SearchResult[],
-            void,
-            unknown
-          >;
-
-          // 收集所有結果
-          const allResults: SearchResult[] = [];
-          for await (const batch of resultsGenerator) {
-            allResults.push(...batch);
-          }
-
-          // 過濾黃色內容
-          let filteredResults = allResults;
-          if (shouldFilterYellow) {
-            filteredResults = allResults.filter(
-              (result) => !isYellowSearchResult(result)
+          try {
+            const sourceResults: SearchResult[] = [];
+            const resultsGenerator = searchFromApiStream(
+              site,
+              queryForSearch,
+              false,
+              SEARCH_SOURCE_TIMEOUT_MS,
+              sourceController.signal,
+              consumePage
             );
-          }
+            try {
+              for (;;) {
+                const next = await nextSearchBatch(
+                  resultsGenerator,
+                  sourceController.signal,
+                  site.name
+                );
+                if (next.done) break;
+                sourceResults.push(...next.value);
+              }
+            } finally {
+              if (sourceController.signal.aborted) {
+                void resultsGenerator.return(undefined).catch(() => undefined);
+              }
+            }
 
-          // 發送該源的搜索結果
-          completedSources++;
+            if (searchController.signal.aborted) return;
 
-          if (!streamClosed) {
+            let filteredResults = sourceResults;
+            if (shouldFilterYellow) {
+              filteredResults = sourceResults.filter(
+                (result) => !isYellowSearchResult(result)
+              );
+            }
+
+            completedSources++;
             const sourceEvent = `data: ${JSON.stringify({
               type: 'source_result',
               source: site.key,
@@ -121,21 +244,16 @@ export async function GET(request: NextRequest) {
               results: filteredResults,
               timestamp: Date.now(),
             })}\n\n`;
-
             if (!safeEnqueue(encoder.encode(sourceEvent))) {
-              streamClosed = true;
-              return; // 連接已關閉，停止處理
+              return;
             }
-          }
 
-          if (filteredResults.length > 0) {
-            allResults.push(...filteredResults);
-          }
-        } catch (error) {
-          // 發送源錯誤事件
-          completedSources++;
-
-          if (!streamClosed) {
+            if (filteredResults.length > 0) {
+              allResults.push(...filteredResults);
+            }
+          } catch (error) {
+            if (searchController.signal.aborted) return;
+            completedSources++;
             const errorEvent = `data: ${JSON.stringify({
               type: 'source_error',
               source: site.key,
@@ -143,46 +261,67 @@ export async function GET(request: NextRequest) {
               error: error instanceof Error ? error.message : '搜索失敗',
               timestamp: Date.now(),
             })}\n\n`;
-
             if (!safeEnqueue(encoder.encode(errorEvent))) {
-              streamClosed = true;
-              return; // 連接已關閉，停止處理
+              return;
             }
-          }
-        }
 
-        // 檢查是否所有源都已完成
-        if (completedSources === apiSites.length) {
-          if (!streamClosed) {
-            // 發送最終完成事件
+            if (error instanceof SearchPageBudgetExceededError) {
+              stopSearch();
+            }
+          } finally {
+            clearTimeout(sourceTimeout);
+            searchController.signal.removeEventListener('abort', abortSource);
+            abortSource();
+          }
+        };
+
+        try {
+          const startEvent = `data: ${JSON.stringify({
+            type: 'start',
+            query,
+            totalSources: apiSites.length,
+            timestamp: Date.now(),
+          })}\n\n`;
+          if (!safeEnqueue(encoder.encode(startEvent))) return;
+
+          await mapWithConcurrency(
+            apiSites,
+            SEARCH_SOURCE_CONCURRENCY,
+            searchSite,
+            searchController.signal
+          );
+
+          if (!searchController.signal.aborted) {
             const completeEvent = `data: ${JSON.stringify({
               type: 'complete',
               totalResults: allResults.length,
               completedSources,
               timestamp: Date.now(),
             })}\n\n`;
-
-            if (safeEnqueue(encoder.encode(completeEvent))) {
-              // 只有在成功發送完成事件後才關閉流
-              try {
-                controller.close();
-              } catch (error) {
-                // ignore
-              }
-            }
+            safeEnqueue(encoder.encode(completeEvent));
+          }
+        } finally {
+          clearTimeout(requestTimeout);
+          request.signal.removeEventListener('abort', stopSearch);
+          releaseSearchStream();
+          try {
+            controller.close();
+          } catch {
+            // The reader may already have disconnected.
           }
         }
-      });
+      },
 
-      // 等待所有搜索完成
-      await Promise.allSettled(searchPromises);
-    },
-
-    cancel() {
-      // 客戶端斷開連接時，標記流已關閉
-      streamClosed = true;
-    },
-  });
+      cancel() {
+        stopSearch();
+      },
+    });
+  } catch (error) {
+    clearTimeout(requestTimeout);
+    request.signal.removeEventListener('abort', stopSearch);
+    releaseSearchStream();
+    throw error;
+  }
 
   // 返回流式響應
   return new Response(stream, {

@@ -6,6 +6,12 @@ import { ConfigConflictError } from '@/lib/config-snapshot';
 import { getStorage } from '@/lib/db';
 import { getRequestOrigin } from '@/lib/request-origin';
 import { createTVBoxToken } from '@/lib/tvbox-auth';
+import {
+  generateTVBoxPassword,
+  getTVBoxAccessConfig,
+  isValidTVBoxPassword,
+  MIN_TVBOX_PASSWORD_LENGTH,
+} from '@/lib/tvbox-security';
 
 export const runtime = 'nodejs';
 
@@ -22,13 +28,10 @@ export async function GET(request: NextRequest) {
   // 本地模式：不強制要求登錄，用環境變量返回只讀信息
   if (storageType === 'localstorage') {
     const baseUrl = buildTvboxConfigUrl(request);
+    const { enabled, password } = getTVBoxAccessConfig(adminConfig);
     return NextResponse.json({
-      enabled:
-        process.env.TVBOX_ENABLED == null ||
-        String(process.env.TVBOX_ENABLED).trim() === ''
-          ? true
-          : String(process.env.TVBOX_ENABLED).toLowerCase() === 'true',
-      password: process.env.PASSWORD || '',
+      enabled,
+      password,
       url: baseUrl,
       localMode: true,
     });
@@ -90,28 +93,39 @@ export async function POST(request: NextRequest) {
   // localstorage 模式：開關由環境變量控制，這裡只允許返回提示，不修改
   if (storageType === 'localstorage') {
     return NextResponse.json(
-      { error: '本地模式下由環境變量 TVBOX_ENABLED 控制開關，口令=PASSWORD' },
+      {
+        error:
+          '本地模式下由環境變量 TVBOX_ENABLED 控制開關，口令=TVBOX_PASSWORD',
+      },
+      { status: 400 }
+    );
+  }
+
+  const finalEnabled =
+    typeof enabled === 'boolean'
+      ? enabled
+      : adminConfig.SiteConfig.TVBoxEnabled === true;
+  let finalPassword = adminConfig.SiteConfig.TVBoxPassword || '';
+  if (mode === 'random') {
+    finalPassword = generateTVBoxPassword();
+  } else if (mode === 'custom' && typeof password === 'string') {
+    finalPassword = password;
+  }
+
+  if (
+    (mode === 'custom' &&
+      finalPassword !== '' &&
+      !isValidTVBoxPassword(finalPassword)) ||
+    (finalEnabled && !isValidTVBoxPassword(finalPassword))
+  ) {
+    return NextResponse.json(
+      { error: `TVBox 密碼至少需要 ${MIN_TVBOX_PASSWORD_LENGTH} 個字符` },
       { status: 400 }
     );
   }
 
   // 非本地模式：允許修改配置並持久化
-  if (typeof enabled === 'boolean') {
-    adminConfig.SiteConfig.TVBoxEnabled = enabled;
-  }
-
-  let finalPassword = adminConfig.SiteConfig.TVBoxPassword || '';
-  if (mode === 'random') {
-    // 簡單隨機口令
-    const alphabet =
-      'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-    finalPassword = Array.from({ length: 16 })
-      .map(() => alphabet[Math.floor(Math.random() * alphabet.length)])
-      .join('');
-  } else if (mode === 'custom' && typeof password === 'string') {
-    finalPassword = password;
-  }
-
+  adminConfig.SiteConfig.TVBoxEnabled = finalEnabled;
   adminConfig.SiteConfig.TVBoxPassword = finalPassword;
 
   const storage = getStorage();

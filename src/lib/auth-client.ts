@@ -1,3 +1,8 @@
+import {
+  clearDownloadStorageCaches,
+  clearDownloadStorageMetadata,
+} from './download-storage';
+
 export type AuthInfo = {
   username?: string;
   role?: 'owner' | 'admin' | 'user';
@@ -10,6 +15,12 @@ const AUTH_CACHE_KEY = 'moontv_auth_cache';
 let cachedAuthInfo: AuthInfo | null = null;
 let inflight: Promise<AuthInfo | null> | null = null;
 let authGeneration = 0;
+
+function authPrincipal(authInfo: AuthInfo | null): string | null {
+  if (authInfo?.username) return `user:${authInfo.username}`;
+  if (authInfo?.mode === 'localstorage') return 'mode:localstorage';
+  return null;
+}
 
 function readCachedAuthInfo(): AuthInfo | null {
   if (typeof window === 'undefined') return null;
@@ -46,28 +57,43 @@ export async function refreshAuthInfo(): Promise<AuthInfo | null> {
   if (inflight) return inflight;
 
   const generation = authGeneration;
-  inflight = (async () => {
+  const request = (async () => {
     try {
       const response = await fetch('/api/auth/me', { cache: 'no-store' });
       if (generation !== authGeneration) return null;
-      if (!response.ok) {
-        cachedAuthInfo = null;
-        writeCachedAuthInfo(null);
-        return null;
-      }
-      const data = (await response.json()) as { user?: AuthInfo | null };
+      if (!response.ok && response.status !== 401) return readCachedAuthInfo();
+      const data = response.ok
+        ? ((await response.json()) as { user?: AuthInfo | null })
+        : null;
       if (generation !== authGeneration) return null;
-      cachedAuthInfo = data?.user || null;
-      writeCachedAuthInfo(cachedAuthInfo);
-      return cachedAuthInfo;
+      const previousAuthInfo = readCachedAuthInfo();
+      const nextAuthInfo = data?.user || null;
+      const previousPrincipal = authPrincipal(previousAuthInfo);
+      const nextPrincipal = authPrincipal(nextAuthInfo);
+
+      if (previousPrincipal && previousPrincipal !== nextPrincipal) {
+        const transitionGeneration = clearPrivateClientStateSync(false);
+        await clearPrivateMediaState();
+        if (transitionGeneration !== authGeneration) return null;
+      }
+
+      cachedAuthInfo = nextAuthInfo;
+      writeCachedAuthInfo(nextAuthInfo);
+      if (previousPrincipal !== nextPrincipal) {
+        window.dispatchEvent(new Event('moontv:auth-changed'));
+      }
+      return nextAuthInfo;
     } catch {
       return generation === authGeneration ? readCachedAuthInfo() : null;
-    } finally {
-      if (generation === authGeneration) inflight = null;
     }
   })();
+  inflight = request;
 
-  return inflight;
+  try {
+    return await request;
+  } finally {
+    if (inflight === request) inflight = null;
+  }
 }
 
 export function clearAuthInfoCache(): void {
@@ -77,9 +103,12 @@ export function clearAuthInfoCache(): void {
   writeCachedAuthInfo(null);
 }
 
-export async function clearPrivateClientState(): Promise<void> {
-  clearAuthInfoCache();
-  if (typeof window === 'undefined') return;
+function clearPrivateClientStateSync(invalidateInflight = true): number {
+  authGeneration += 1;
+  if (invalidateInflight) inflight = null;
+  cachedAuthInfo = null;
+  writeCachedAuthInfo(null);
+  if (typeof window === 'undefined') return authGeneration;
 
   window.dispatchEvent(new Event('moontv:logout'));
 
@@ -87,9 +116,7 @@ export async function clearPrivateClientState(): Promise<void> {
     Object.keys(localStorage).forEach((key) => {
       if (
         key.startsWith(USER_CACHE_PREFIX) ||
-        key.startsWith('danmakuSource:') ||
-        key === 'downloadTasks' ||
-        key === 'downloadTaskStates'
+        key.startsWith('danmakuSource:')
       ) {
         localStorage.removeItem(key);
       }
@@ -100,6 +127,11 @@ export async function clearPrivateClientState(): Promise<void> {
     // Storage may be unavailable in private browsing modes.
   }
 
+  clearDownloadStorageMetadata();
+  return authGeneration;
+}
+
+async function clearPrivateMediaState(): Promise<void> {
   try {
     const { getVideoPrefetcher, getNextEpisodePrefetcher } = await import(
       './video-prefetcher'
@@ -111,9 +143,14 @@ export async function clearPrivateClientState(): Promise<void> {
     ]);
     const { clearVideoCache } = await import('./video-cache');
     await clearVideoCache();
-    if (typeof caches !== 'undefined')
-      await caches.delete('moontv-download-segments');
   } catch {
     // 不支援離線快取的瀏覽器仍應正常登出。
   }
+
+  await clearDownloadStorageCaches();
+}
+
+export async function clearPrivateClientState(): Promise<void> {
+  clearPrivateClientStateSync();
+  await clearPrivateMediaState();
 }

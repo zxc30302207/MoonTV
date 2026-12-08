@@ -589,8 +589,10 @@ async function initConfig() {
         DanmakuApiBaseUrl:
           process.env.NEXT_PUBLIC_DANMU_API_BASE_URL ||
           DEFAULT_DANMAKU_API_BASE_URL,
-        TVBoxEnabled: false,
-        TVBoxPassword: '',
+        TVBoxEnabled:
+          String(process.env.TVBOX_ENABLED || '').trim().toLowerCase() ===
+          'true',
+        TVBoxPassword: process.env.TVBOX_PASSWORD || '',
         PlaybackSaveInterval: defaultPlaybackSaveInterval(storageType),
       },
       UserConfig: {
@@ -709,8 +711,8 @@ export async function getConfig(): Promise<AdminConfig> {
     if (storageType === 'localstorage') {
       const raw = process.env.TVBOX_ENABLED;
       adminConfig.SiteConfig.TVBoxEnabled =
-        raw == null ? true : String(raw).toLowerCase() === 'true';
-      adminConfig.SiteConfig.TVBoxPassword = process.env.PASSWORD || '';
+        String(raw || '').trim().toLowerCase() === 'true';
+      adminConfig.SiteConfig.TVBoxPassword = process.env.TVBOX_PASSWORD || '';
     } else {
       adminConfig.SiteConfig.TVBoxEnabled =
         typeof adminConfig.SiteConfig.TVBoxEnabled === 'boolean'

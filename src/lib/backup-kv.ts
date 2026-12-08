@@ -4,6 +4,11 @@ import type { ImportUserData } from '@/app/api/admin/data_migration/validation';
 
 import type { AdminConfig } from './admin.types';
 import { normalizePasswordForStorage } from './password';
+import {
+  WATCH_ROOM_STATE_KEY,
+  watchRoomStateForBackup,
+  watchRoomStateForRestore,
+} from './watch-room/state';
 
 type Row = { key: string; value: unknown };
 const fields = {
@@ -29,7 +34,11 @@ export function snapshotToBackup(rows: Row[]): {
         row.key
       );
     if (!match) {
-      extraRows.push(row);
+      extraRows.push(
+        row.key === WATCH_ROOM_STATE_KEY
+          ? { key: row.key, value: watchRoomStateForBackup(row.value) }
+          : row
+      );
       continue;
     }
     const [, username, namespace, key] = match;
@@ -94,6 +103,7 @@ export async function backupToRows(
       rows.push({ key: `${prefix}today-updated`, value: user.todayUpdated });
   }
   const keys = new Set(rows.map((row) => row.key));
+  let hasWatchRoomState = false;
   for (const row of data.extraRows || []) {
     if (
       keys.has(row.key) ||
@@ -101,7 +111,20 @@ export async function backupToRows(
     )
       throw new Error('備份資料鍵重複或格式不合法');
     keys.add(row.key);
-    rows.push(row);
+    if (row.key === WATCH_ROOM_STATE_KEY) {
+      hasWatchRoomState = true;
+      rows.push({
+        key: row.key,
+        value: watchRoomStateForRestore(row.value),
+      });
+    } else {
+      rows.push(row);
+    }
   }
+  if (!hasWatchRoomState)
+    rows.push({
+      key: WATCH_ROOM_STATE_KEY,
+      value: watchRoomStateForRestore(),
+    });
   return rows;
 }

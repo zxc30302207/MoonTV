@@ -2776,11 +2776,10 @@ const SiteConfigComponent = ({
 
   // TVBox 密碼生成
   const generateRandomPassword = () => {
-    const alphabet =
-      'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-    return Array.from({ length: 16 })
-      .map(() => alphabet[Math.floor(Math.random() * alphabet.length)])
-      .join('');
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(24));
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(
+      ''
+    );
   };
 
   const getTvboxConfigUrl = () => {
@@ -3565,7 +3564,7 @@ const SiteConfigComponent = ({
               訪問密碼
               {isLocalStorage && (
                 <span className='ml-2 text-xs text-gray-500 dark:text-gray-400'>
-                  (本地模式口令為環境變量 PASSWORD)
+                  (本地模式口令為環境變量 TVBOX_PASSWORD)
                 </span>
               )}
             </label>
@@ -3604,7 +3603,7 @@ const SiteConfigComponent = ({
               </button>
             </div>
             <p className='mt-1 text-xs text-gray-500 dark:text-gray-400'>
-              建議使用隨機生成的密碼
+              至少 16 個字符，建議使用隨機生成的獨立密碼
             </p>
           </div>
         </div>

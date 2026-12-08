@@ -1,5 +1,7 @@
 import * as cheerio from 'cheerio';
-import { createHash } from 'crypto';
+
+import { readBoundedText } from './bounded-response';
+import { solveDoubanProofOfWork } from './douban-proof-of-work';
 
 type DoubanCookieCache = {
   cookie: string;
@@ -7,6 +9,17 @@ type DoubanCookieCache = {
 };
 
 let doubanCookieCache: DoubanCookieCache | null = null;
+let doubanCookieAcquisition: Promise<string> | null = null;
+
+const DOUBAN_REQUEST_TIMEOUT_MS = 10000;
+const MAX_DOUBAN_HTML_BYTES = 2 * 1024 * 1024;
+const MAX_VERIFICATION_HTML_BYTES = 256 * 1024;
+
+type DoubanDeadline = {
+  signal: AbortSignal;
+  remainingMs: () => number;
+  dispose: () => void;
+};
 
 /**
  * 通用的豆瓣數據獲取函數
@@ -45,15 +58,17 @@ export async function fetchDoubanData<T>(url: string): Promise<T> {
   }
 }
 
-export async function fetchDoubanHtml(url: string): Promise<string> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
+export async function fetchDoubanHtml(
+  url: string,
+  requestSignal?: AbortSignal
+): Promise<string> {
+  const deadline = createDoubanDeadline(requestSignal);
   const headers = {
     ...doubanHtmlHeaders(),
     Origin: 'https://movie.douban.com',
   };
   const fetchOptions: RequestInit = {
-    signal: controller.signal,
+    signal: deadline.signal,
     redirect: 'manual',
     headers,
   };
@@ -62,7 +77,15 @@ export async function fetchDoubanHtml(url: string): Promise<string> {
     let response = await fetch(url, fetchOptions);
 
     if (isDoubanVerificationRedirect(response)) {
-      const cookie = await getDoubanVerificationCookie(url, response);
+      const location = response.headers.get('location');
+      void response.body?.cancel().catch(() => undefined);
+      const cookie = await getDoubanVerificationCookie(
+        url,
+        location,
+        deadline.signal,
+        deadline.remainingMs()
+      );
+      deadline.remainingMs();
       response = await fetch(url, {
         ...fetchOptions,
         headers: {
@@ -72,20 +95,23 @@ export async function fetchDoubanHtml(url: string): Promise<string> {
       });
     }
 
-    clearTimeout(timeoutId);
     if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
       throw new Error(`HTTP error! Status: ${response.status}`);
     }
 
-    const html = await response.text();
+    const html = await readBoundedText(
+      response,
+      MAX_DOUBAN_HTML_BYTES,
+      deadline.remainingMs()
+    );
     if (isDoubanVerificationHtml(html)) {
       throw new Error('Douban verification page returned');
     }
 
     return html;
-  } catch (error) {
-    clearTimeout(timeoutId);
-    throw error;
+  } finally {
+    deadline.dispose();
   }
 }
 
@@ -105,77 +131,127 @@ function isDoubanVerificationRedirect(response: Response): boolean {
 
 async function getDoubanVerificationCookie(
   originalUrl: string,
-  redirectResponse?: Response
+  redirectLocation: string | null,
+  requestSignal: AbortSignal,
+  remainingMs: number
 ): Promise<string> {
   const cachedCookie = getCachedDoubanCookie();
   if (cachedCookie) {
     return cachedCookie;
   }
 
-  const location =
-    redirectResponse?.headers.get('location') ||
-    (await resolveVerificationLocation(originalUrl));
-
-  if (!location) {
-    throw new Error('Douban verification location missing');
+  if (!doubanCookieAcquisition) {
+    doubanCookieAcquisition = acquireDoubanVerificationCookie(
+      originalUrl,
+      redirectLocation,
+      remainingMs
+    ).finally(() => {
+      doubanCookieAcquisition = null;
+    });
   }
 
-  const verificationUrl = new URL(location, originalUrl).toString();
-  const verificationResponse = await fetch(verificationUrl, {
-    headers: doubanHtmlHeaders(),
-  });
+  return waitForSignal(doubanCookieAcquisition, requestSignal);
+}
 
-  if (!verificationResponse.ok) {
-    throw new Error(
-      `Failed to fetch douban verification page: ${verificationResponse.status}`
+async function acquireDoubanVerificationCookie(
+  originalUrl: string,
+  redirectLocation: string | null,
+  timeoutMs: number
+): Promise<string> {
+  const deadline = createDoubanDeadline(undefined, timeoutMs);
+
+  try {
+    const location =
+      redirectLocation ||
+      (await resolveVerificationLocation(originalUrl, deadline.signal));
+
+    if (!location) {
+      throw new Error('Douban verification location missing');
+    }
+
+    const verificationUrl = new URL(location, originalUrl);
+    if (
+      verificationUrl.protocol !== 'https:' ||
+      verificationUrl.hostname !== 'sec.douban.com'
+    ) {
+      throw new Error('Invalid douban verification location');
+    }
+    const verificationResponse = await fetch(verificationUrl, {
+      headers: doubanHtmlHeaders(),
+      signal: deadline.signal,
+    });
+
+    if (!verificationResponse.ok) {
+      void verificationResponse.body?.cancel().catch(() => undefined);
+      throw new Error(
+        `Failed to fetch douban verification page: ${verificationResponse.status}`
+      );
+    }
+
+    const verificationHtml = await readBoundedText(
+      verificationResponse,
+      MAX_VERIFICATION_HTML_BYTES,
+      deadline.remainingMs()
     );
+    const challenge = parseDoubanVerificationChallenge(verificationHtml);
+    if (!challenge) {
+      throw new Error('Failed to parse douban verification challenge');
+    }
+
+    const solution = await solveDoubanProofOfWork(challenge.cha, {
+      signal: deadline.signal,
+      timeoutMs: deadline.remainingMs(),
+    });
+    const formBody = new URLSearchParams({
+      tok: challenge.tok,
+      cha: challenge.cha,
+      sol: solution.toString(),
+      red: challenge.red,
+    });
+
+    const submitResponse = await fetch('https://sec.douban.com/c', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        ...doubanHtmlHeaders(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: formBody.toString(),
+      signal: deadline.signal,
+    });
+
+    const cookie = extractDoubanCookie(
+      submitResponse.headers.get('set-cookie')
+    );
+    void submitResponse.body?.cancel().catch(() => undefined);
+    if (!cookie) {
+      throw new Error('No douban verification cookie received');
+    }
+
+    doubanCookieCache = {
+      cookie,
+      expiresAt: Date.now() + 300000,
+    };
+
+    return cookie;
+  } finally {
+    deadline.dispose();
   }
-
-  const verificationHtml = await verificationResponse.text();
-  const challenge = parseDoubanVerificationChallenge(verificationHtml);
-  if (!challenge) {
-    throw new Error('Failed to parse douban verification challenge');
-  }
-
-  const formBody = new URLSearchParams({
-    tok: challenge.tok,
-    cha: challenge.cha,
-    sol: solveProofOfWork(challenge.cha).toString(),
-    red: challenge.red,
-  });
-
-  const submitResponse = await fetch('https://sec.douban.com/c', {
-    method: 'POST',
-    redirect: 'manual',
-    headers: {
-      ...doubanHtmlHeaders(),
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: formBody.toString(),
-  });
-
-  const cookie = extractDoubanCookie(submitResponse.headers.get('set-cookie'));
-  if (!cookie) {
-    throw new Error('No douban verification cookie received');
-  }
-
-  doubanCookieCache = {
-    cookie,
-    expiresAt: Date.now() + 300000,
-  };
-
-  return cookie;
 }
 
 async function resolveVerificationLocation(
-  url: string
+  url: string,
+  signal: AbortSignal
 ): Promise<string | null> {
   const response = await fetch(url, {
     redirect: 'manual',
     headers: doubanHtmlHeaders(),
+    signal,
   });
 
-  return response.headers.get('location');
+  const location = response.headers.get('location');
+  void response.body?.cancel().catch(() => undefined);
+  return location;
 }
 
 function parseDoubanVerificationChallenge(html: string): {
@@ -191,22 +267,6 @@ function parseDoubanVerificationChallenge(html: string): {
   if (!tok || !cha || !red) return null;
 
   return { tok, cha, red };
-}
-
-function solveProofOfWork(challenge: string, difficulty = 4): number {
-  const prefix = '0'.repeat(difficulty);
-  let nonce = 0;
-
-  while (nonce < Number.MAX_SAFE_INTEGER) {
-    nonce += 1;
-    const hash = createHash('sha512')
-      .update(`${challenge}${nonce}`)
-      .digest('hex');
-
-    if (hash.startsWith(prefix)) return nonce;
-  }
-
-  throw new Error('Douban proof-of-work solution not found');
 }
 
 function extractDoubanCookie(setCookieHeader: string | null): string {
@@ -230,6 +290,90 @@ function getCachedDoubanCookie(): string | null {
   return isDoubanCookieCacheValid() && doubanCookieCache
     ? doubanCookieCache.cookie
     : null;
+}
+
+function createDoubanDeadline(
+  parentSignal?: AbortSignal,
+  timeoutMs = DOUBAN_REQUEST_TIMEOUT_MS
+): DoubanDeadline {
+  const controller = new AbortController();
+  const expiresAt = Date.now() + timeoutMs;
+  const abortFromParent = () =>
+    controller.abort(
+      parentSignal?.reason instanceof Error
+        ? parentSignal.reason
+        : new DOMException('Douban request aborted', 'AbortError')
+    );
+  const timeoutId = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException('Douban request deadline exceeded', 'TimeoutError')
+      ),
+    timeoutMs
+  );
+
+  if (parentSignal?.aborted) {
+    abortFromParent();
+  } else {
+    parentSignal?.addEventListener('abort', abortFromParent, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    remainingMs: () => {
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0 && !controller.signal.aborted) {
+        controller.abort(
+          new DOMException('Douban request deadline exceeded', 'TimeoutError')
+        );
+      }
+      if (controller.signal.aborted) {
+        throw controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new DOMException('Douban request aborted', 'AbortError');
+      }
+      return remaining;
+    },
+    dispose: () => {
+      clearTimeout(timeoutId);
+      parentSignal?.removeEventListener('abort', abortFromParent);
+    },
+  };
+}
+
+function waitForSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('Douban request aborted', 'AbortError')
+    );
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException('Douban request aborted', 'AbortError')
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
 }
 
 function doubanHtmlHeaders() {

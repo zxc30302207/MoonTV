@@ -22,4 +22,19 @@ describe('search source concurrency', () => {
     expect(peak).toBe(2);
     expect(result).toEqual([0, 2, 4, 6, 8]);
   });
+
+  it('does not claim queued work after cancellation', async () => {
+    const controller = new AbortController();
+    const claimed: number[] = [];
+    await mapWithConcurrency(
+      [0, 1, 2, 3],
+      1,
+      async (value) => {
+        claimed.push(value);
+        controller.abort();
+      },
+      controller.signal
+    );
+    expect(claimed).toEqual([0]);
+  });
 });

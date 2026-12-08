@@ -102,6 +102,7 @@ function makeIframe(src: string): Transporter {
   const onReady = (event: MessageEvent) => {
     if (
       event.data === 'stream-saver-ready' &&
+      event.origin === window.location.origin &&
       event.source === iframe.contentWindow
     ) {
       transporter.loaded = true;
@@ -149,7 +150,11 @@ function makePopup(src: string): Transporter {
   };
 
   const onReady = (evt: MessageEvent) => {
-    if (evt.source === popup.frame) {
+    if (
+      evt.data === 'stream-saver-ready' &&
+      evt.origin === window.location.origin &&
+      evt.source === popup.frame
+    ) {
       popup.loaded = true;
       window.removeEventListener('message', onReady);
       const event = new Event('load');
@@ -179,7 +184,7 @@ export function createWriteStream(filename: string) {
     mc = new MessageChannel();
 
     // 處理文件名
-    filename = encodeURIComponent(filename.replace(/\//g, ':'))
+    const encodedFilename = encodeURIComponent(filename.replace(/\//g, ':'))
       .replace(/['()]/g, escape)
       .replace(/\*/g, '%2A');
 
@@ -248,21 +253,21 @@ export function createWriteStream(filename: string) {
 
     const response = {
       transferringReadable: supportsTransformStream,
-      pathname: Math.random().toString().slice(-6) + '/' + filename,
-      headers: {
-        'Content-Type': 'application/octet-stream; charset=utf-8',
-        'Content-Disposition': "attachment; filename*=UTF-8''" + filename,
-      },
+      filename: encodedFilename,
     };
 
     if (middleTransporter.loaded) {
-      middleTransporter.postMessage(response, '*', [mc.port2]);
+      middleTransporter.postMessage(response, window.location.origin, [
+        mc.port2,
+      ]);
     } else {
       middleTransporter.addEventListener(
         'load',
         () => {
           if (middleTransporter && mc) {
-            middleTransporter.postMessage(response, '*', [mc.port2]);
+            middleTransporter.postMessage(response, window.location.origin, [
+              mc.port2,
+            ]);
           }
         },
         { once: true }

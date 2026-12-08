@@ -6,6 +6,10 @@ import { AlertCircle, CheckCircle } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useState } from 'react';
 
+import {
+  clearPrivateClientState,
+  refreshAuthInfo,
+} from '@/lib/auth-client';
 import { checkForUpdates, CURRENT_VERSION, UpdateStatus } from '@/lib/version';
 
 import { useSite } from '@/components/SiteProvider';
@@ -147,6 +151,8 @@ function LoginPageClient() {
       });
 
       if (res.ok) {
+        await clearPrivateClientState();
+        await refreshAuthInfo();
         const redirect = getSafeRedirect(searchParams.get('redirect'));
         router.replace(redirect);
       } else if (res.status === 401) {
@@ -176,6 +182,8 @@ function LoginPageClient() {
       });
 
       if (res.ok) {
+        await clearPrivateClientState();
+        await refreshAuthInfo();
         const redirect = getSafeRedirect(searchParams.get('redirect'));
         router.replace(redirect);
       } else {

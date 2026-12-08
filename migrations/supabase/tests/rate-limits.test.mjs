@@ -31,6 +31,21 @@ try {
       'utf8'
     )
   );
+  await db.exec(
+    await readFile(
+      new URL('../20261206170000_search_ws_rate_limit.sql', import.meta.url),
+      'utf8'
+    )
+  );
+  await db.exec(
+    await readFile(
+      new URL(
+        '../20261208000000_douban_comments_rate_limit.sql',
+        import.meta.url
+      ),
+      'utf8'
+    )
+  );
   await test('grants deny public consumers and enable service only', async () => {
     for (const role of ['anon', 'authenticated']) {
       const { rows } = await db.query(
@@ -84,6 +99,10 @@ try {
     assert.equal((await consume('register')).remaining, 4);
     assert.equal((await consume('login', 'b'.repeat(64))).remaining, 9);
     assert.equal((await consume('m3u8-proxy')).remaining, 1199);
+    assert.equal((await consume('search-ws')).remaining, 29);
+    const comments = await consume('douban-comments');
+    assert.equal(comments.remaining, 59);
+    assert.equal(comments.limit, 60);
   });
   await test('expiry resets counter without adding duplicate rows', async () => {
     await db.query(

@@ -1,19 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { getVerifiedAuthInfo } from '@/lib/auth-server';
-import { readBoundedText } from '@/lib/bounded-response';
 import {
   buildDanmakuUpstreamHeaders,
   buildDanmakuUpstreamUrl,
   getDanmakuUpstreamBaseUrl,
   getDanmakuUpstreamConfigError,
 } from '@/lib/danmaku.server';
+import { createDanmakuProxyResponse } from '@/lib/danmaku-proxy-response';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const REQUEST_TIMEOUT_MS = 10000;
-const SUPPORTED_FORMATS = new Set(['xml', 'json']);
 
 export async function GET(
   request: NextRequest,
@@ -32,9 +31,7 @@ export async function GET(
 
     const { searchParams } = new URL(request.url);
     const requestedFormat = searchParams.get('format') || 'xml';
-    const format = SUPPORTED_FORMATS.has(requestedFormat)
-      ? requestedFormat
-      : 'xml';
+    const format = requestedFormat === 'json' ? 'json' : 'xml';
     const upstream = await getDanmakuUpstreamBaseUrl();
     const upstreamPath = `/api/v2/comment/${encodeURIComponent(episodeId)}`;
     const configError = getDanmakuUpstreamConfigError(upstream);
@@ -56,10 +53,7 @@ export async function GET(
       }
     );
 
-    return await proxyResponse(
-      response,
-      format === 'json' ? 'application/json' : 'application/xml'
-    );
+    return await createDanmakuProxyResponse(response, format);
   } catch (error) {
     return NextResponse.json(
       {
@@ -85,20 +79,4 @@ function createTimeoutSignal(timeoutMs: number): AbortSignal {
   const controller = new AbortController();
   setTimeout(() => controller.abort(), timeoutMs);
   return controller.signal;
-}
-
-async function proxyResponse(response: Response, fallbackContentType: string) {
-  const body = await readBoundedText(
-    response,
-    16 * 1024 * 1024,
-    REQUEST_TIMEOUT_MS
-  );
-  return new NextResponse(body, {
-    status: response.status,
-    headers: {
-      'Cache-Control': 'no-store',
-      'Content-Type':
-        response.headers.get('content-type') || fallbackContentType,
-    },
-  });
 }
