@@ -17,8 +17,10 @@ function response(data: string | Uint8Array, ok = true): Response {
   return {
     ok,
     status: ok ? 200 : 404,
-    text: async () => data,
-    arrayBuffer: async () => (data as Uint8Array).buffer,
+    text: async () =>
+      typeof data === 'string' ? data : new TextDecoder().decode(data),
+    arrayBuffer: async () =>
+      (typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data)).buffer,
   } as Response;
 }
 

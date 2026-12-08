@@ -1,13 +1,22 @@
-/** @jest-environment node */
-
-const mockSolveDoubanProofOfWork = jest.fn();
-jest.mock('./douban-proof-of-work', () => ({
-  solveDoubanProofOfWork: mockSolveDoubanProofOfWork,
-}));
+import { MessageChannel, MessagePort } from 'node:worker_threads';
 
 import { fetchDoubanHtml, isDoubanVerificationHtml } from './douban';
+import { solveDoubanProofOfWork } from './douban-proof-of-work';
+
+jest.mock('./douban-proof-of-work', () => ({
+  solveDoubanProofOfWork: jest.fn(),
+}));
+
+const mockSolveDoubanProofOfWork =
+  solveDoubanProofOfWork as jest.MockedFunction<typeof solveDoubanProofOfWork>;
 
 const originalFetch = global.fetch;
+
+beforeAll(async () => {
+  Object.assign(globalThis, { MessageChannel, MessagePort });
+  const { Headers, Response } = await import('undici');
+  Object.assign(globalThis, { Headers, Response });
+});
 
 afterEach(() => {
   global.fetch = originalFetch;

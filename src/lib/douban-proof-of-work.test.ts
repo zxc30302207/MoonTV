@@ -33,7 +33,7 @@ test('stops worker computation when the shared deadline aborts', async () => {
 
   expect(heartbeatObserved).toBe(true);
 
-  controller.abort(new DOMException('deadline', 'TimeoutError'));
+  controller.abort(Object.assign(new Error('deadline'), { name: 'TimeoutError' }));
 
   await expect(result).rejects.toMatchObject({ name: 'TimeoutError' });
 });

@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { MessageChannel, MessagePort } = require('node:worker_threads');
+Object.assign(globalThis, { MessageChannel, MessagePort });
 const { Headers, Request, Response } = require('undici');
 
 const workerSource = fs.readFileSync(
