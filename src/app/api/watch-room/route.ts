@@ -43,6 +43,13 @@ const ACTIONS = new Set([
   'chat',
   'leave',
 ]);
+
+class RoomAuthorizationError extends Error {
+  constructor(readonly status: 401 | 403, message: string) {
+    super(message);
+  }
+}
+
 function json(body: unknown, status = 200) {
   return NextResponse.json(body, { status, headers: PRIVATE_HEADERS });
 }
@@ -72,44 +79,77 @@ export async function POST(request: NextRequest) {
     return json({ ok: false, error: '請求格式無效或超過大小限制' }, 400);
   }
   try {
-    const [config, sites] = await Promise.all([
-      getConfig(),
-      getAvailableApiSites(auth.username),
-    ]);
-    const allowAdult = canAccessAdultContent(config, auth.username);
-    const canAccess = (path: string, title: string) => {
-      if (!validPlayPath(path)) return false;
-      const params = new URL(path, 'https://moontv.invalid').searchParams;
-      if (params.has('url')) return false;
-      const source = params.get('source');
-      // Empty rooms can be created from the lobby before choosing a film.
-      if (!source) return !params.has('id') && !params.size;
-      const site = sites.find((item) => item.key === source);
-      return (
-        !!site &&
-        (allowAdult ||
-          !isYellowSearchResult({
-            source,
-            source_name: site.name,
-            title,
-          } as SearchResult))
-      );
+    const username = auth.username;
+    const loadAuthorization = async (
+      suppliedAuth?: Awaited<ReturnType<typeof getVerifiedAuthInfo>>
+    ) => {
+      const currentAuth = suppliedAuth ?? (await getVerifiedAuthInfo(request));
+      if (!currentAuth?.username || currentAuth.username !== username)
+        throw new RoomAuthorizationError(401, '請先登入');
+      const [config, sites] = await Promise.all([
+        getConfig(),
+        getAvailableApiSites(currentAuth.username),
+      ]);
+      const allowAdult = canAccessAdultContent(config, currentAuth.username);
+      const canAccess = (path: string, title: string) => {
+        if (!validPlayPath(path)) return false;
+        const params = new URL(path, 'https://moontv.invalid').searchParams;
+        if (params.has('url')) return false;
+        const source = params.get('source');
+        // Empty rooms can be created from the lobby before choosing a film.
+        if (!source) return !params.has('id') && !params.size;
+        const site = sites.find((item) => item.key === source);
+        return (
+          !!site &&
+          (allowAdult ||
+            !isYellowSearchResult({
+              source,
+              source_name: site.name,
+              title,
+            } as SearchResult))
+        );
+      };
+      if (
+        (input.action === 'create' || input.action === 'sync') &&
+        input.playPath &&
+        !canAccess(input.playPath, input.title || '')
+      )
+        throw new RoomAuthorizationError(403, '播放來源未授權');
+      return {
+        canAccess,
+        identity: {
+          name: cleanText(currentAuth.username, MAX_NAME_LENGTH),
+          owner: currentAuth.username,
+        },
+        policy: JSON.stringify([
+          currentAuth.username,
+          allowAdult,
+          sites.map((site) => [site.key, site.name]),
+        ]),
+      };
     };
-    if (
-      (input.action === 'create' || input.action === 'sync') &&
-      input.playPath &&
-      !canAccess(input.playPath, input.title || '')
-    )
-      return json({ ok: false, error: '播放來源未授權' }, 403);
-    const identity = {
-      name: cleanText(auth.username, MAX_NAME_LENGTH),
-      owner: auth.username,
-    };
-    const result = await roomTransaction((store) =>
-      handleRoomAction(input, identity, accessibleStore(store, canAccess))
+
+    await loadAuthorization(auth);
+    let attemptPolicy = '';
+    const result = await roomTransaction(
+      async (store) => {
+        const authorization = await loadAuthorization();
+        attemptPolicy = authorization.policy;
+        return handleRoomAction(
+          input,
+          authorization.identity,
+          accessibleStore(store, authorization.canAccess)
+        );
+      },
+      {
+        beforeCommit: async () =>
+          (await loadAuthorization()).policy === attemptPolicy,
+      }
     );
     return json(result, result.ok ? 200 : 400);
-  } catch {
+  } catch (error) {
+    if (error instanceof RoomAuthorizationError)
+      return json({ ok: false, error: error.message }, error.status);
     return json({ ok: false, error: '觀影室暫時無法使用，請稍後重試' }, 503);
   }
 }

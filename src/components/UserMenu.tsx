@@ -1327,7 +1327,7 @@ export const UserMenu: React.FC = () => {
                 {storageType === 'localstorage' && (
                   <p className='text-xs text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-900/20 px-3 py-2 rounded-lg'>
                     💡 本地模式，開關由環境變量 TVBOX_ENABLED 控制，口令為
-                    PASSWORD
+                    TVBOX_PASSWORD
                   </p>
                 )}
 

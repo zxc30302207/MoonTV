@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-var-requires */
+import { clearAuthInfoCache } from './auth-client';
 import {
   clearDownloadSegments,
   loadDownloadState,
@@ -6,7 +7,25 @@ import {
   restoreDownloadProgress,
   saveDownloadSegment,
 } from './download-persistence';
+import {
+  DOWNLOAD_STORAGE_OWNER_KEY,
+  downloadSegmentCacheName,
+  downloadStateKey,
+  getDownloadOwnerNamespace,
+} from './download-storage';
 import type { M3U8Task } from './m3u8-downloader';
+
+const aliceNamespace = getDownloadOwnerNamespace({ username: 'alice' });
+
+if (!aliceNamespace) throw new Error('Expected a test owner namespace');
+
+function authenticate(username: string) {
+  clearAuthInfoCache();
+  sessionStorage.setItem(
+    'moontv_auth_cache',
+    JSON.stringify({ username, role: 'user' })
+  );
+}
 
 const makeTask = (): M3U8Task =>
   ({
@@ -35,12 +54,18 @@ describe('download resume integrity', () => {
   });
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
+    authenticate('alice');
+    localStorage.setItem(DOWNLOAD_STORAGE_OWNER_KEY, aliceNamespace);
     jest.clearAllMocks();
   });
   it('uses valid namespaced HTTP cache keys', async () => {
     await saveDownloadSegment('task:a', 0, new Uint8Array([1, 2]).buffer);
+    expect(caches.open).toHaveBeenCalledWith(
+      downloadSegmentCacheName(aliceNamespace)
+    );
     expect(cache.put.mock.calls[0][0]).toBe(
-      'http://localhost/__moontv_downloads__/task%3Aa/0'
+      `http://localhost/__moontv_downloads__/${aliceNamespace}/task%3Aa/0`
     );
   });
   it('reuses a complete cached segment', async () => {
@@ -67,17 +92,33 @@ describe('download resume integrity', () => {
     expect(cache.match).not.toHaveBeenCalled();
   });
   it('clears only this task, not similarly named tasks', async () => {
-    const own = { url: 'http://localhost/__moontv_downloads__/abc/0' };
+    const own = {
+      url: `http://localhost/__moontv_downloads__/${aliceNamespace}/abc/0`,
+    };
     cache.keys.mockResolvedValue([
       own,
-      { url: 'http://localhost/__moontv_downloads__/abc2/0' },
+      {
+        url: `http://localhost/__moontv_downloads__/${aliceNamespace}/abc2/0`,
+      },
     ]);
     await clearDownloadSegments('abc');
     expect(cache.delete).toHaveBeenCalledTimes(1);
     expect(cache.delete).toHaveBeenCalledWith(own);
   });
   it('ignores malformed saved state', () => {
-    localStorage.setItem('downloadTaskStates', '{"one":{"totalSegments":2}}');
+    localStorage.setItem(
+      downloadStateKey(aliceNamespace),
+      '{"one":{"totalSegments":2}}'
+    );
+    expect(loadDownloadState('one')).toBeNull();
+  });
+  it('does not read another account namespace', () => {
+    const task = makeTask();
+    persistDownloadState('one', task);
+    const bobNamespace = getDownloadOwnerNamespace({ username: 'bob' });
+    if (!bobNamespace) throw new Error('Expected a test owner namespace');
+    authenticate('bob');
+    localStorage.setItem(DOWNLOAD_STORAGE_OWNER_KEY, bobNamespace);
     expect(loadDownloadState('one')).toBeNull();
   });
 });
@@ -93,7 +134,7 @@ describe('resume manifest identity', () => {
   };
   const legacy = (task: M3U8Task) => {
     localStorage.setItem(
-      'downloadTaskStates',
+      downloadStateKey(aliceNamespace),
       JSON.stringify({
         one: {
           finishList: task.finishList,
@@ -104,7 +145,12 @@ describe('resume manifest identity', () => {
       })
     );
   };
-  beforeEach(() => localStorage.clear());
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+    authenticate('alice');
+    localStorage.setItem(DOWNLOAD_STORAGE_OWNER_KEY, aliceNamespace);
+  });
   it.each(['encryption', 'range'])(
     'rejects legacy %s bytes without a trusted identity',
     async (kind) => {
@@ -148,9 +194,9 @@ describe('resume manifest identity', () => {
     task.segmentEncryption = [{ ...encryption }, null];
     task.downloadedSegments = new Map([[0, new ArrayBuffer(2)]]);
     persistDownloadState('one', task);
-    expect(localStorage.getItem('downloadTaskStates')).not.toContain(
-      encryption.key
-    );
+    expect(
+      localStorage.getItem(downloadStateKey(aliceNamespace))
+    ).not.toContain(encryption.key);
     expect(await restoreDownloadProgress('one', task)).toBe(1);
   });
 });

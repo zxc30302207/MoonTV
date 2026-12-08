@@ -1,5 +1,62 @@
 /* eslint-disable */
 
+const BLOCKED_REQUEST_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'cookie2',
+  'proxy-authorization',
+]);
+
+const BLOCKED_RESPONSE_HEADERS = new Set([
+  'access-control-allow-credentials',
+  'authentication-info',
+  'clear-site-data',
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'location',
+  'nel',
+  'proxy-authenticate',
+  'proxy-authentication-info',
+  'refresh',
+  'report-to',
+  'reporting-endpoints',
+  'service-worker-allowed',
+  'set-cookie',
+  'set-cookie2',
+  'www-authenticate',
+  'x-content-security-policy',
+  'x-webkit-csp',
+]);
+
+const ACTIVE_CONTENT_TYPES = new Set([
+  'application/ecmascript',
+  'application/javascript',
+  'application/pdf',
+  'application/xml',
+  'application/xhtml+xml',
+  'application/x-ecmascript',
+  'application/x-javascript',
+  'image/svg+xml',
+  'multipart/x-mixed-replace',
+  'text/ecmascript',
+  'text/html',
+  'text/javascript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+  'text/jscript',
+  'text/livescript',
+  'text/xml',
+  'text/x-ecmascript',
+  'text/x-javascript',
+]);
+
+const PROXY_CONTENT_SECURITY_POLICY =
+  "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 addEventListener('fetch', (event) => {
   event.respondWith(handleRequest(event.request));
 });
@@ -26,50 +83,47 @@ async function handleRequest(request) {
     // 保留查詢參數
     actualUrlStr += url.search;
 
-    // 創建新 Headers 對象，排除以 'cf-' 開頭的請求頭
-    const newHeaders = filterHeaders(
-      request.headers,
-      (name) => !name.startsWith('cf-')
-    );
+    // 不將 Worker 來源的憑證轉發到不受信任的目標站點。
+    const newHeaders = filterRequestHeaders(request.headers);
 
     // 創建一個新的請求以訪問目標 URL
     const modifiedRequest = new Request(actualUrlStr, {
       headers: newHeaders,
       method: request.method,
       body: request.body,
+      credentials: 'omit',
       redirect: 'manual',
     });
 
     // 發起對目標 URL 的請求
     const response = await fetch(modifiedRequest);
-    let body = response.body;
-
     // 處理重定向
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      body = response.body;
-      // 創建新的 Response 對象以修改 Location 頭部
-      return handleRedirect(response, body);
-    } else if (response.headers.get('Content-Type')?.includes('text/html')) {
-      body = await handleHtmlContent(
-        response,
-        url.protocol,
-        url.host,
-        actualUrlStr
-      );
+    if (
+      [301, 302, 303, 307, 308].includes(response.status) &&
+      response.headers.has('location')
+    ) {
+      return handleRedirect(response, actualUrlStr);
     }
 
-    // 創建修改後的響應對象
-    const modifiedResponse = new Response(body, {
+    // HTML、JavaScript 與其他可執行文件不能在共用的 Worker 來源上呈現。
+    if (isActiveContentType(response.headers.get('Content-Type'))) {
+      await response.body?.cancel();
+      const blockedResponse = jsonResponse(
+        { error: 'Active content is not supported by this proxy' },
+        415
+      );
+      setProxyResponseHeaders(blockedResponse.headers);
+      return blockedResponse;
+    }
+
+    // 僅保留不會授予目標站點 Worker 來源權限的響應標頭。
+    const modifiedResponse = new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
-      headers: response.headers,
+      headers: filterResponseHeaders(response.headers),
     });
 
-    // 添加禁用緩存的頭部
-    setNoCacheHeaders(modifiedResponse.headers);
-
-    // 添加 CORS 頭部，允許跨域訪問
-    setCorsHeaders(modifiedResponse.headers);
+    setProxyResponseHeaders(modifiedResponse.headers);
 
     return modifiedResponse;
   } catch (error) {
@@ -91,37 +145,32 @@ function ensureProtocol(url, defaultProtocol) {
 }
 
 // 處理重定向
-function handleRedirect(response, body) {
-  const location = new URL(response.headers.get('location'));
-  const modifiedLocation = `/${encodeURIComponent(location.toString())}`;
-  return new Response(body, {
+function handleRedirect(response, actualUrlStr) {
+  const headers = filterResponseHeaders(response.headers);
+  const location = response.headers.get('location');
+  if (location) {
+    const resolvedLocation = new URL(location, actualUrlStr);
+    headers.set(
+      'Location',
+      `/${encodeURIComponent(resolvedLocation.toString())}`
+    );
+  }
+  setProxyResponseHeaders(headers);
+
+  return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
-    headers: {
-      ...response.headers,
-      Location: modifiedLocation,
-    },
+    headers,
   });
 }
 
-// 處理 HTML 內容中的相對路徑
-async function handleHtmlContent(response, protocol, host, actualUrlStr) {
-  const originalText = await response.text();
-  const regex = new RegExp('((href|src|action)=["\'])/(?!/)', 'g');
-  let modifiedText = replaceRelativePaths(
-    originalText,
-    protocol,
-    host,
-    new URL(actualUrlStr).origin
+// 辨識會被瀏覽器當作文件或工作程式執行的媒體類型。
+function isActiveContentType(contentType) {
+  const mediaType = contentType?.split(';', 1)[0].trim().toLowerCase();
+  return Boolean(
+    mediaType &&
+      (ACTIVE_CONTENT_TYPES.has(mediaType) || mediaType.endsWith('+xml'))
   );
-
-  return modifiedText;
-}
-
-// 替換 HTML 內容中的相對路徑
-function replaceRelativePaths(text, protocol, host, origin) {
-  const regex = new RegExp('((href|src|action)=["\'])/(?!/)', 'g');
-  return text.replace(regex, `$1${protocol}//${host}/${origin}/`);
 }
 
 // 返回 JSON 格式的響應
@@ -139,6 +188,25 @@ function filterHeaders(headers, filterFunc) {
   return new Headers([...headers].filter(([name]) => filterFunc(name)));
 }
 
+// 過濾可能洩露 Worker 來源帳戶狀態的請求標頭。
+function filterRequestHeaders(headers) {
+  return filterHeaders(headers, (name) => {
+    const normalizedName = name.toLowerCase();
+    return (
+      !normalizedName.startsWith('cf-') &&
+      !BLOCKED_REQUEST_HEADERS.has(normalizedName)
+    );
+  });
+}
+
+// 移除可在 Worker 來源上建立持久狀態或覆寫安全策略的標頭。
+function filterResponseHeaders(headers) {
+  return filterHeaders(
+    headers,
+    (name) => !BLOCKED_RESPONSE_HEADERS.has(name.toLowerCase())
+  );
+}
+
 // 設置禁用緩存的頭部
 function setNoCacheHeaders(headers) {
   headers.set('Cache-Control', 'no-store');
@@ -149,6 +217,15 @@ function setCorsHeaders(headers) {
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE');
   headers.set('Access-Control-Allow-Headers', '*');
+}
+
+// 對所有來自目標站點的響應強制使用代理自有的安全策略。
+function setProxyResponseHeaders(headers) {
+  setNoCacheHeaders(headers);
+  setCorsHeaders(headers);
+  headers.set('Content-Security-Policy', PROXY_CONTENT_SECURITY_POLICY);
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('X-Content-Type-Options', 'nosniff');
 }
 
 // 返回根目錄的 HTML

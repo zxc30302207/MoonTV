@@ -38,7 +38,36 @@ test('single snapshot round trip preserves all namespaces, duplicate titles, fut
     revokedBefore: 300,
     generation: expect.any(String),
   });
-  expect(restored).toHaveLength(rows.length);
+  expect(
+    restored.find((r) => r.key === 'watch-room:state:v1')?.value
+  ).toEqual({ revision: 0, rooms: [], lifecycle: expect.any(String) });
+  expect(restored).toHaveLength(rows.length + 1);
+});
+
+test('watch-room lifecycle is excluded from backups and regenerated for restore', async () => {
+  const snapshot = snapshotToBackup([
+    { key: 'admin:config', value: config },
+    {
+      key: 'watch-room:state:v1',
+      value: {
+        revision: 7,
+        rooms: [['ABC234', { room: { title: 'Saved' } }]],
+        lifecycle: '11111111-1111-4111-8111-111111111111',
+      },
+    },
+  ]);
+  expect(snapshot.extraRows[0].value).toEqual({
+    revision: 7,
+    rooms: [['ABC234', { room: { title: 'Saved' } }]],
+  });
+  const restored = await backupToRows(snapshot);
+  expect(
+    restored.find((row) => row.key === 'watch-room:state:v1')?.value
+  ).toEqual({
+    revision: 7,
+    rooms: [['ABC234', { room: { title: 'Saved' } }]],
+    lifecycle: expect.stringMatching(/^[0-9a-f-]{36}$/),
+  });
 });
 
 test('malformed reserved keys fail explicitly instead of overwriting a credential or omitting records', () => {

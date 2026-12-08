@@ -9,11 +9,15 @@
 
 import CryptoJS from 'crypto-js';
 
+import { getCachedAuthInfo } from './auth-client';
+import {
+  downloadSegmentCacheName,
+  downloadStateKey,
+  getDownloadOwnerNamespace,
+  getDownloadStorageGeneration,
+  isDownloadNamespaceActive,
+} from './download-storage';
 import type { M3U8Task } from './m3u8-downloader';
-
-const DOWNLOAD_STATE_KEY = 'downloadTaskStates';
-/** 普通模式下已下載片段的 Cache Storage 桶名 */
-const DOWNLOAD_SEGMENT_CACHE = 'moontv-download-segments';
 
 /** 單個任務持久化的最小狀態：只存各片段完成狀態，不存 ArrayBuffer 數據 */
 export interface DownloadTaskPersistState {
@@ -34,10 +38,17 @@ export interface DownloadTaskPersistState {
 
 type StateMap = Record<string, DownloadTaskPersistState>;
 
+function activeNamespace(): string | null {
+  const namespace = getDownloadOwnerNamespace(getCachedAuthInfo());
+  return namespace && isDownloadNamespaceActive(namespace) ? namespace : null;
+}
+
 function readAll(): StateMap {
   if (typeof window === 'undefined') return {};
+  const namespace = activeNamespace();
+  if (!namespace) return {};
   try {
-    const raw = window.localStorage.getItem(DOWNLOAD_STATE_KEY);
+    const raw = window.localStorage.getItem(downloadStateKey(namespace));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -50,8 +61,13 @@ function readAll(): StateMap {
 
 function writeAll(map: StateMap): void {
   if (typeof window === 'undefined') return;
+  const namespace = activeNamespace();
+  if (!namespace) return;
   try {
-    window.localStorage.setItem(DOWNLOAD_STATE_KEY, JSON.stringify(map));
+    window.localStorage.setItem(
+      downloadStateKey(namespace),
+      JSON.stringify(map)
+    );
   } catch {
     // 隱私模式 / 配額滿時靜默失敗，不影響下載本身
   }
@@ -138,9 +154,13 @@ export function clearDownloadState(taskId: string): void {
 /* 普通模式下已下載片段的 Cache Storage 持久化（用於刷新後續傳復用）  */
 /* ------------------------------------------------------------------ */
 
-function segmentCacheKey(taskId: string, index: number): string {
+function segmentCacheKey(
+  namespace: string,
+  taskId: string,
+  index: number
+): string {
   return new URL(
-    `/__moontv_downloads__/${encodeURIComponent(taskId)}/${index}`,
+    `/__moontv_downloads__/${namespace}/${encodeURIComponent(taskId)}/${index}`,
     window.location.origin
   ).href;
 }
@@ -153,10 +173,18 @@ export async function saveDownloadSegment(
 ): Promise<void> {
   if (signal?.aborted) return;
   if (typeof caches === 'undefined') return;
+  const namespace = activeNamespace();
+  if (!namespace) return;
+  const generation = getDownloadStorageGeneration();
   try {
-    const cache = await caches.open(DOWNLOAD_SEGMENT_CACHE);
-    if (signal?.aborted) return;
-    const key = segmentCacheKey(taskId, index);
+    const cache = await caches.open(downloadSegmentCacheName(namespace));
+    if (
+      signal?.aborted ||
+      generation !== getDownloadStorageGeneration() ||
+      !isDownloadNamespaceActive(namespace)
+    )
+      return;
+    const key = segmentCacheKey(namespace, taskId, index);
     await cache.put(
       key,
       new Response(data, {
@@ -164,7 +192,12 @@ export async function saveDownloadSegment(
         headers: { 'Content-Type': 'application/octet-stream' },
       })
     );
-    if (signal?.aborted) await cache.delete(key);
+    if (
+      signal?.aborted ||
+      generation !== getDownloadStorageGeneration() ||
+      !isDownloadNamespaceActive(namespace)
+    )
+      await cache.delete(key);
   } catch {
     // 寫緩存失敗不影響下載，只是無法跨刷新復用
   }
@@ -175,11 +208,23 @@ export async function loadDownloadSegment(
   index: number
 ): Promise<ArrayBuffer | null> {
   if (typeof caches === 'undefined') return null;
+  const namespace = activeNamespace();
+  if (!namespace) return null;
+  const generation = getDownloadStorageGeneration();
   try {
-    const cache = await caches.open(DOWNLOAD_SEGMENT_CACHE);
-    const resp = await cache.match(segmentCacheKey(taskId, index));
+    const cache = await caches.open(downloadSegmentCacheName(namespace));
+    if (
+      generation !== getDownloadStorageGeneration() ||
+      !isDownloadNamespaceActive(namespace)
+    )
+      return null;
+    const resp = await cache.match(segmentCacheKey(namespace, taskId, index));
     if (!resp) return null;
-    return await resp.arrayBuffer();
+    const data = await resp.arrayBuffer();
+    return generation === getDownloadStorageGeneration() &&
+      isDownloadNamespaceActive(namespace)
+      ? data
+      : null;
   } catch {
     return null;
   }
@@ -187,11 +232,14 @@ export async function loadDownloadSegment(
 
 export async function clearDownloadSegments(taskId: string): Promise<void> {
   if (typeof caches === 'undefined') return;
+  const namespace = activeNamespace();
+  if (!namespace) return;
   try {
-    const cache = await caches.open(DOWNLOAD_SEGMENT_CACHE);
+    const cache = await caches.open(downloadSegmentCacheName(namespace));
+    if (!isDownloadNamespaceActive(namespace)) return;
     const keys = await cache.keys();
     const prefix = new URL(
-      `/__moontv_downloads__/${encodeURIComponent(taskId)}/`,
+      `/__moontv_downloads__/${namespace}/${encodeURIComponent(taskId)}/`,
       window.location.origin
     ).href;
     await Promise.all(

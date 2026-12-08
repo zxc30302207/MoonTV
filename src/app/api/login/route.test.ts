@@ -15,8 +15,7 @@ jest.mock('@/lib/auth-server', () => ({
   isUserSessionCurrent: mockIsUserSessionCurrent,
 }));
 jest.mock('@/lib/rate-limit', () => ({
-  getClientIp: () => 'test',
-  rateLimit: mockRateLimit,
+  rateLimitTrustedClient: mockRateLimit,
   getRateLimitHeaders: () => ({}),
 }));
 
@@ -50,13 +49,19 @@ describe('login membership requirement', () => {
       })
     );
   }
-  it('fails closed with 503 and does not verify credentials when shared limiter is unavailable', async () => {
-    mockRateLimit.mockReturnValueOnce({ allowed: false, unavailable: true } as never);
-    const response = await login();
-    expect(response.status).toBe(503);
-    expect(mockVerify).not.toHaveBeenCalled();
-    expect(mockConfig).not.toHaveBeenCalled();
-  });
+  it(
+    'fails closed with 503 and does not verify credentials when the trusted-client limiter is unavailable',
+    async () => {
+      mockRateLimit.mockReturnValueOnce({
+        allowed: false,
+        unavailable: true,
+      } as never);
+      const response = await login();
+      expect(response.status).toBe(503);
+      expect(mockVerify).not.toHaveBeenCalled();
+      expect(mockConfig).not.toHaveBeenCalled();
+    }
+  );
   it('does not issue a cookie for a password-only account', async () => {
     mockConfig.mockResolvedValue({ UserConfig: { Users: [] } });
     const response = await login();

@@ -19,6 +19,10 @@ import {
 
 export type StreamSaverMode = 'disabled' | 'service-worker' | 'file-system';
 
+const MAX_M3U8_PLAYLIST_BYTES = 4 * 1024 * 1024;
+const AES_128_KEY_BYTES = 16;
+const M3U8_AGGREGATE_TIMEOUT_MS = 30_000;
+
 /**
  * 暫停/恢復控制器
  * 用於控制下載任務的暫停和恢復，而不是直接銷毀下載線程
@@ -352,7 +356,11 @@ export async function parseM3U8(
   const abort = () => controller.abort();
   parentSignal?.addEventListener('abort', abort, { once: true });
   if (parentSignal?.aborted) controller.abort();
-  const deadline = new MediaRequestDeadline(controller);
+  const deadline = new MediaRequestDeadline(
+    controller,
+    15_000,
+    M3U8_AGGREGATE_TIMEOUT_MS
+  );
   try {
     return await parseM3U8Internal(
       url,
@@ -384,9 +392,9 @@ async function parseM3U8Internal(
     preferred,
     deadline
   );
-  const content = response.body?.getReader
-    ? new TextDecoder().decode(await deadline.readBody(response))
-    : await deadline.wait(response.text());
+  const content = new TextDecoder().decode(
+    await deadline.readBody(response, MAX_M3U8_PLAYLIST_BYTES)
+  );
   const m3u8Str = options?.transformPlaylist?.(content) ?? content;
 
   if (m3u8Str.substring(0, 7).toUpperCase() !== '#EXTM3U') {
@@ -491,8 +499,11 @@ async function parseM3U8Internal(
               preferred,
               deadline
             );
-            const bytes = await deadline.readBody(keyResponse);
-            if (bytes.byteLength !== 16)
+            const bytes = await deadline.readBody(
+              keyResponse,
+              AES_128_KEY_BYTES
+            );
+            if (bytes.byteLength !== AES_128_KEY_BYTES)
               throw new Error('AES-128 金鑰長度必須為 16 bytes');
             keys.set(uri, arrayBufferToWordArray(bytes));
           }

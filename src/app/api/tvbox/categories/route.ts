@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
 
 import { getConfig } from '@/lib/config';
+import { enforceCredentialRateLimit } from '@/lib/credential-rate-limit';
+import { getDoubanRecommendations } from '@/lib/douban-recommendations';
+import {
+  getTVBoxAccessConfig,
+  isValidTVBoxPassword,
+  verifyTVBoxPassword,
+} from '@/lib/tvbox-security';
 
 export const runtime = 'nodejs';
 
@@ -11,6 +18,9 @@ function asRecord(value: unknown): UnknownRecord | null {
 }
 
 export async function GET(request: Request) {
+  const rateLimitResponse = await enforceCredentialRateLimit(request);
+  if (rateLimitResponse) return rateLimitResponse;
+
   const url = new URL(request.url);
   const allowQueryPassword = process.env.TVBOX_ALLOW_QUERY_PASSWORD === 'true';
   const inputPassword =
@@ -21,23 +31,20 @@ export async function GET(request: Request) {
     '';
 
   const adminConfig = await getConfig();
-  const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
-  const enabled =
-    storageType === 'localstorage'
-      ? process.env.TVBOX_ENABLED == null
-        ? true
-        : String(process.env.TVBOX_ENABLED).toLowerCase() === 'true'
-      : adminConfig.SiteConfig.TVBoxEnabled === true;
-  const password =
-    storageType === 'localstorage'
-      ? process.env.PASSWORD || ''
-      : adminConfig.SiteConfig.TVBoxPassword || '';
+  const { enabled, password } = getTVBoxAccessConfig(adminConfig);
 
   if (!enabled) {
     return NextResponse.json({ error: 'TVBox 接口未開啟' }, { status: 403 });
   }
 
-  if (!password || inputPassword !== password) {
+  if (!isValidTVBoxPassword(password)) {
+    return NextResponse.json(
+      { error: 'TVBox 密碼配置無效' },
+      { status: 503 }
+    );
+  }
+
+  if (!verifyTVBoxPassword(inputPassword, password)) {
     return NextResponse.json({ error: '密碼錯誤或未提供' }, { status: 401 });
   }
 
@@ -99,6 +106,7 @@ export async function GET(request: Request) {
       let category = '';
       let label = '';
       let sort = '';
+      let year = '';
       if (tParam && tParam >= 1 && tParam <= selectors.length) {
         const sel = selectors[tParam - 1];
         kind = sel.kind;
@@ -109,9 +117,6 @@ export async function GET(request: Request) {
         label = wdParam;
       }
 
-      const origin = url.origin;
-      const qs = new URLSearchParams();
-      qs.set('kind', kind);
       // 處理「熱門/最新」無數據的問題：
       // - 熱門：不傳 category/label，由後端按默認推薦返回
       // - 最新：不傳 category/label，傳 sort=time
@@ -120,23 +125,27 @@ export async function GET(request: Request) {
         category = '';
         label = '';
         // 按首頁策略靠近「最新上映」：限定年份為當年
-        const year = new Date().getFullYear();
-        qs.set('year', String(year));
+        year = String(new Date().getFullYear());
       } else if (category === '熱門') {
         category = '';
         label = '';
       }
 
-      if (category) qs.set('category', category);
-      if (label) qs.set('label', label);
-      qs.set('start', String((pgParam - 1) * pageSize));
-      qs.set('limit', String(pageSize));
-      if (sort) qs.set('sort', sort);
-
-      const resp = await fetch(
-        `${origin}/api/douban/recommends?${qs.toString()}`
-      );
-      const data: unknown = await resp.json();
+      let data: unknown;
+      try {
+        data = await getDoubanRecommendations({
+          kind,
+          pageLimit: pageSize,
+          pageStart: (pgParam - 1) * pageSize,
+          category,
+          label,
+          year,
+          sort,
+        });
+      } catch {
+        // Preserve the previous self-call behavior for upstream error responses.
+        data = { list: [] };
+      }
       const dataRecord = asRecord(data);
       const rawList = dataRecord?.list;
       const list = Array.isArray(rawList)

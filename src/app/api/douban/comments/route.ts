@@ -3,10 +3,30 @@ import { NextResponse } from 'next/server';
 import { getCacheTime } from '@/lib/config';
 import { fetchDoubanHtml, isDoubanVerificationHtml } from '@/lib/douban';
 import { parseDoubanCommentsHtml } from '@/lib/douban-comments';
+import { getClientIp, getRateLimitHeaders, rateLimit } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
 
 export async function GET(request: Request) {
+  const rateLimitResult = await rateLimit(getClientIp(request), {
+    limit: 60,
+    windowMs: 60_000,
+    prefix: 'douban-comments',
+  });
+  if (!rateLimitResult.allowed) {
+    return NextResponse.json(
+      {
+        error: rateLimitResult.unavailable
+          ? '服務暫時無法使用，請稍後再試'
+          : '請求過於頻繁，請稍後再試',
+      },
+      {
+        status: rateLimitResult.unavailable ? 503 : 429,
+        headers: getRateLimitHeaders(rateLimitResult),
+      }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
   const doubanId = searchParams.get('id') || '';
   const start = Number.parseInt(searchParams.get('start') || '0', 10);
@@ -27,7 +47,7 @@ export async function GET(request: Request) {
   const target = `https://movie.douban.com/subject/${doubanId}/comments?start=${start}&limit=${limit}&status=P&sort=new_score`;
 
   try {
-    const html = await fetchDoubanHtml(target);
+    const html = await fetchDoubanHtml(target, request.signal);
     if (isDoubanVerificationHtml(html)) {
       throw new Error('Douban verification page returned');
     }

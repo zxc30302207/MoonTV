@@ -6,7 +6,7 @@ Apply `migrations/supabase/20261026100617_shared_rate_limits.sql` before deployi
 
 Each governed request makes one no-store POST to the existing Supabase Data API, without automatic retry. The RPC atomically inserts/increments a fixed-window counter using the database clock and saturates at limit+1. Limits are fixed inside the RPC, not supplied by request callers:
 
-- login: 10/minute
+- login and public TVBox credential verification (shared scope): 10/minute
 - register: 5/minute
 - image-proxy: 300/minute
 - m3u8-parse and m3u8-filter: 60/minute
@@ -26,9 +26,9 @@ A lost RPC response may consume one token and returns 503. The next request does
 
 The server hashes scope+client IP with HMAC-SHA256 using the existing server-only PASSWORD; raw IPs are not persisted. Hashes are pseudonymous, not a guarantee of anonymity. Password rotation changes the namespace and effectively resets current limits.
 
-On Vercel only `x-vercel-forwarded-for` is trusted when VERCEL=1. The official request-header documentation states that Vercel overwrites X-Forwarded-For to prevent spoofing and describes x-vercel-forwarded-for as the equivalent platform header, unlike a proxy-overwritten X-Forwarded-For. This is the documented trust model, not an observation of this production deployment; verify actual header delivery in staging before rollout. It must contain one valid IP; lists, malformed values and missing headers share the conservative `unknown` bucket. IPv6 spellings are normalized. Arbitrary X-Forwarded-For, CF and True-Client-IP headers are ignored.
+On Vercel only `x-vercel-forwarded-for` is trusted when VERCEL=1. The official request-header documentation states that Vercel overwrites X-Forwarded-For to prevent spoofing and describes x-vercel-forwarded-for as the equivalent platform header, unlike a proxy-overwritten X-Forwarded-For. This is the documented trust model, not an observation of this production deployment; verify actual header delivery in staging before rollout. It must contain one valid IP; lists, malformed values and missing headers produce an unidentified client. IPv6 spellings are normalized. Arbitrary X-Forwarded-For, CF and True-Client-IP headers are ignored.
 
-Self-hosted deployments may explicitly set RATE_LIMIT_TRUSTED_IP_HEADER to a header that their trusted ingress always strips/replaces. Do not set it when clients can directly reach the app or control the header. Without that operator configuration, clients share `unknown`, which may limit legitimate aggregate traffic. No such environment or ingress security setting is automatically changed by this patch.
+Self-hosted deployments must set RATE_LIMIT_TRUSTED_IP_HEADER to a syntactically valid header that their trusted ingress always strips/replaces before exposing password-protected login or registration. Do not set it when clients can directly reach the app or control the header. Without that operator configuration, authentication returns HTTP 503 before consuming a local or shared low-capacity bucket. Passwordless local mode remains available, and localstorage registration remains unsupported. Other rate-limited proxy endpoints continue to use the conservative shared `unknown` bucket.
 
 Reference: https://vercel.com/docs/headers/request-headers (platform overwrite behavior); https://supabase.com/docs/guides/database/functions (function permissions); https://supabase.com/docs/reference/javascript/rpc (Data API RPC).
 

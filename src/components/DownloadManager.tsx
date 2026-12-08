@@ -4,6 +4,13 @@ import { Download, List, Pause, Play, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Swal from 'sweetalert2';
 
+import { refreshAuthInfo } from '@/lib/auth-client';
+import {
+  DOWNLOAD_STORAGE_OWNER_KEY,
+  prepareDownloadStorage,
+  readDownloadTasks,
+  writeDownloadTasks,
+} from '@/lib/download-storage';
 import { formatTime } from '@/lib/formatTime';
 import {
   downloadM3U8Video,
@@ -90,6 +97,28 @@ const DownloadManager = ({
   const isUnloading = useRef(false);
   // 防止重復觸發合並的標記
   const mergingTaskIds = useRef(new Set<string>());
+  const storageNamespaceRef = useRef<string | null>(null);
+  const storageInitGenerationRef = useRef(0);
+  const [storageReady, setStorageReady] = useState(false);
+
+  const clearTasksForPrincipalTransition = useCallback(() => {
+    storageInitGenerationRef.current += 1;
+    storageNamespaceRef.current = null;
+    setStorageReady(false);
+    tasksRef.current.forEach((task) => {
+      task.abortController?.abort();
+      task.pauseResumeController?.destroy();
+    });
+    tasksRef.current = [];
+    pendingQueueRef.current = [];
+    launchedTaskIdsRef.current.clear();
+    mergingTaskIds.current.clear();
+    activeDownloadsRef.current = 0;
+    hasAutoResumed.current = false;
+    setShowAddModal(false);
+    setViewingSegmentsTaskId(null);
+    setTasks([]);
+  }, []);
 
   // 同步 tasks 到 ref
   useEffect(() => {
@@ -97,18 +126,29 @@ const DownloadManager = ({
   }, [tasks]);
 
   useEffect(() => {
-    onReady?.();
-  }, [onReady]);
+    if (storageReady) onReady?.();
+  }, [onReady, storageReady]);
 
-  // 從 localStorage 加載任務
+  // 驗證持久化狀態的帳號歸屬後，才載入該帳號的任務。
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('downloadTasks');
+    let mounted = true;
+
+    const initializeStorage = async () => {
+      const generation = ++storageInitGenerationRef.current;
+      const authInfo = await refreshAuthInfo();
+      if (!mounted || generation !== storageInitGenerationRef.current) return;
+      const namespace = await prepareDownloadStorage(authInfo);
+      if (!mounted || generation !== storageInitGenerationRef.current) return;
+
+      storageNamespaceRef.current = namespace;
+      let processedTasks: DownloadTask[] = [];
+      const saved = namespace ? readDownloadTasks(namespace) : null;
       if (saved) {
         try {
           const savedTasks = JSON.parse(saved);
+          if (!Array.isArray(savedTasks)) throw new Error('Invalid task list');
 
-          const processedTasks = savedTasks.map(
+          processedTasks = savedTasks.map(
             (t: DownloadTask & { _originalStatus?: string }) => {
               // 使用 _originalStatus 判斷是否需要自動恢復
               const wasDownloading =
@@ -132,19 +172,34 @@ const DownloadManager = ({
               };
             }
           );
-
-          setTasks(processedTasks);
         } catch {
           // 忽略解析錯誤
         }
       }
-    }
-  }, []);
+
+      tasksRef.current = processedTasks;
+      setTasks(processedTasks);
+      setStorageReady(true);
+    };
+
+    const handleAuthChanged = () => {
+      clearTasksForPrincipalTransition();
+      void initializeStorage();
+    };
+
+    void initializeStorage();
+    window.addEventListener('moontv:auth-changed', handleAuthChanged);
+    return () => {
+      mounted = false;
+      storageInitGenerationRef.current += 1;
+      window.removeEventListener('moontv:auth-changed', handleAuthChanged);
+    };
+  }, [clearTasksForPrincipalTransition]);
 
   // 自動恢復因刷新頁面而暫停的下載任務
   useEffect(() => {
     // 只執行一次自動恢復
-    if (hasAutoResumed.current) return;
+    if (!storageReady || hasAutoResumed.current) return;
 
     const tasksToResume = tasks.filter(
       (t) => t.autoResume && t.status === 'paused'
@@ -163,11 +218,17 @@ const DownloadManager = ({
         setTasks((prev) => prev.map((t) => ({ ...t, autoResume: false })));
       }, 500);
     }
-  }, [tasks]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [storageReady, tasks]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 保存任務到 localStorage
   useEffect(() => {
-    if (typeof window !== 'undefined' && !isUnloading.current) {
+    const namespace = storageNamespaceRef.current;
+    if (
+      typeof window !== 'undefined' &&
+      storageReady &&
+      namespace &&
+      !isUnloading.current
+    ) {
       const tasksToSave = tasks.map(
         ({
           abortController: _abortController,
@@ -194,40 +255,57 @@ const DownloadManager = ({
           _originalStatus: rest.status,
         })
       );
-      localStorage.setItem('downloadTasks', JSON.stringify(tasksToSave));
+      const saved = writeDownloadTasks(
+        namespace,
+        JSON.stringify(tasksToSave)
+      );
 
       // 觸發自定義事件，通知任務列表更新
-      if (typeof window !== 'undefined') {
+      if (saved) {
         window.dispatchEvent(new Event('downloadTasksUpdated'));
       }
     }
-  }, [tasks]);
+  }, [storageReady, tasks]);
 
   // 頁面卸載/刷新時取消所有正在下載的任務
   useEffect(() => {
-    const handleBeforeUnload = () => {
-      // 標記頁面正在卸載
-      isUnloading.current = true;
-
-      // 使用 ref 獲取最新的 tasks
+    const stopLiveTasks = () => {
       tasksRef.current.forEach((task) => {
         if (task.status === 'downloading' && task.abortController) {
           task.abortController.abort();
         }
-        if (task.pauseResumeController) {
-          task.pauseResumeController.destroy();
-        }
+        task.pauseResumeController?.destroy();
       });
     };
+    const handleBeforeUnload = () => {
+      // 標記頁面正在卸載
+      isUnloading.current = true;
+      stopLiveTasks();
+    };
+    const handleLogout = () => {
+      stopLiveTasks();
+      clearTasksForPrincipalTransition();
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (
+        event.key === DOWNLOAD_STORAGE_OWNER_KEY &&
+        event.newValue !== storageNamespaceRef.current
+      ) {
+        handleLogout();
+        void refreshAuthInfo();
+      }
+    };
 
-    window.addEventListener('moontv:logout', handleBeforeUnload);
+    window.addEventListener('moontv:logout', handleLogout);
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('storage', handleStorage);
 
     return () => {
-      window.removeEventListener('moontv:logout', handleBeforeUnload);
+      window.removeEventListener('moontv:logout', handleLogout);
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('storage', handleStorage);
     };
-  }, []); // 空依賴數組，避免重復綁定/解綁
+  }, [clearTasksForPrincipalTransition]);
 
   // 執行下載任務（核心下載邏輯）
   const executeDownload = useCallback(
@@ -510,6 +588,7 @@ const DownloadManager = ({
     maxRetries: number;
     parsedTask?: M3U8Task; // 批量下載時其他集沒有預解析數據，由 startOne 異步解析
   }) => {
+    if (!storageNamespaceRef.current) return;
     // 批量添加時多任務同毫秒創建，追加隨機後綴防止 id 撞車
     const taskId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const controller = new AbortController();

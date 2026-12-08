@@ -2,7 +2,9 @@
 
 const mockGetAvailableApiSites = jest.fn();
 const mockGetConfig = jest.fn();
+const mockRateLimit = jest.fn(() => ({ allowed: true }));
 const mockVerifyTVBoxTokenPayload = jest.fn();
+const TVBOX_PASSWORD = 'tvbox-secret-long-enough';
 
 const mockIsUserSessionCurrent = jest.fn();
 jest.mock('@/lib/auth-server', () => ({
@@ -14,12 +16,17 @@ jest.mock('@/lib/config', () => ({
   getConfig: mockGetConfig,
 }));
 
+jest.mock('@/lib/rate-limit', () => ({
+  rateLimitTrustedClient: mockRateLimit,
+  getRateLimitHeaders: () => ({}),
+}));
+
 jest.mock('@/lib/tvbox-auth', () => ({
   verifyTVBoxTokenPayload: mockVerifyTVBoxTokenPayload,
 }));
 
 describe('/api/tvbox/config', () => {
-  const originalStorageType = process.env.NEXT_PUBLIC_STORAGE_TYPE;
+  const originalEnv = { ...process.env };
 
   beforeAll(() => {
     const { MessageChannel, MessagePort } = require('worker_threads');
@@ -30,6 +37,7 @@ describe('/api/tvbox/config', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRateLimit.mockReturnValue({ allowed: true });
     process.env.NEXT_PUBLIC_STORAGE_TYPE = 'supabase';
     mockIsUserSessionCurrent.mockResolvedValue(true);
     mockGetConfig.mockResolvedValue({
@@ -38,7 +46,7 @@ describe('/api/tvbox/config', () => {
       },
       SiteConfig: {
         TVBoxEnabled: true,
-        TVBoxPassword: 'tvbox-secret',
+        TVBoxPassword: TVBOX_PASSWORD,
       },
     });
     mockGetAvailableApiSites.mockResolvedValue([
@@ -51,11 +59,66 @@ describe('/api/tvbox/config', () => {
   });
 
   afterEach(() => {
-    if (originalStorageType === undefined) {
-      delete process.env.NEXT_PUBLIC_STORAGE_TYPE;
-    } else {
-      process.env.NEXT_PUBLIC_STORAGE_TYPE = originalStorageType;
-    }
+    process.env = { ...originalEnv };
+  });
+
+  it('shares the login budget and fails closed before loading TVBox configuration', async () => {
+    mockRateLimit.mockReturnValueOnce({
+      allowed: false,
+      unavailable: true,
+    } as never);
+    const { GET } = await import('./route');
+
+    const response = await GET(
+      new Request('http://localhost/api/tvbox/config')
+    );
+
+    expect(response.status).toBe(503);
+    expect(mockRateLimit).toHaveBeenCalledWith(
+      expect.objectContaining({ headers: expect.anything() }),
+      { limit: 10, windowMs: 60_000, prefix: 'login' }
+    );
+    expect(mockGetConfig).not.toHaveBeenCalled();
+  });
+
+  it('uses an explicitly enabled local secret instead of the site password', async () => {
+    process.env.NEXT_PUBLIC_STORAGE_TYPE = 'localstorage';
+    process.env.TVBOX_ENABLED = 'true';
+    process.env.TVBOX_PASSWORD = TVBOX_PASSWORD;
+    process.env.PASSWORD = 'primary-site-password';
+    const { GET } = await import('./route');
+
+    const primaryPasswordResponse = await GET(
+      new Request('http://localhost/api/tvbox/config', {
+        headers: { 'x-tvbox-password': 'primary-site-password' },
+      })
+    );
+    const tvboxResponse = await GET(
+      new Request('http://localhost/api/tvbox/config', {
+        headers: { 'x-tvbox-password': TVBOX_PASSWORD },
+      })
+    );
+
+    expect(primaryPasswordResponse.status).toBe(401);
+    expect(tvboxResponse.status).toBe(200);
+    expect(mockGetAvailableApiSites).toHaveBeenCalledWith(undefined);
+  });
+
+  it('rejects an enabled weak TVBox secret before credential comparison', async () => {
+    mockGetConfig.mockResolvedValue({
+      UserConfig: { Users: [] },
+      SiteConfig: { TVBoxEnabled: true, TVBoxPassword: 'weak-secret' },
+    });
+    const { GET } = await import('./route');
+
+    const response = await GET(
+      new Request('http://localhost/api/tvbox/config?un=legacy', {
+        headers: { 'x-tvbox-password': 'weak-secret' },
+      })
+    );
+
+    expect(response.status).toBe(503);
+    expect(mockGetAvailableApiSites).not.toHaveBeenCalled();
   });
 
   it('uses signed tokens to calculate user-visible sources', async () => {
@@ -67,7 +130,7 @@ describe('/api/tvbox/config', () => {
 
     await GET(
       new Request('http://localhost/api/tvbox/config?token=signed-token', {
-        headers: { 'x-tvbox-password': 'tvbox-secret' },
+        headers: { 'x-tvbox-password': TVBOX_PASSWORD },
       }) as Request
     );
 
@@ -85,7 +148,7 @@ describe('/api/tvbox/config', () => {
     const { GET } = await import('./route');
     const response = await GET(
       new Request('http://localhost/api/tvbox/config?token=signed-token', {
-        headers: { 'x-tvbox-password': 'tvbox-secret' },
+        headers: { 'x-tvbox-password': TVBOX_PASSWORD },
       })
     );
     expect(mockIsUserSessionCurrent).toHaveBeenCalledWith(
@@ -104,7 +167,7 @@ describe('/api/tvbox/config', () => {
     await GET(
       new Request(
         `http://localhost/api/tvbox/config?un=${encodeURIComponent(legacyUn)}`,
-        { headers: { 'x-tvbox-password': 'tvbox-secret' } }
+        { headers: { 'x-tvbox-password': TVBOX_PASSWORD } }
       ) as Request
     );
 
@@ -121,7 +184,7 @@ describe('/api/tvbox/config', () => {
       });
       if (state !== 'revoked') {
         mockGetConfig.mockResolvedValue({
-          SiteConfig: { TVBoxEnabled: true, TVBoxPassword: 'tvbox-secret' },
+          SiteConfig: { TVBoxEnabled: true, TVBoxPassword: TVBOX_PASSWORD },
           UserConfig: {
             Users:
               state === 'deleted'
@@ -135,7 +198,7 @@ describe('/api/tvbox/config', () => {
       const { GET } = await import('./route');
       const response = await GET(
         new Request('http://localhost/api/tvbox/config?token=signed-token', {
-          headers: { 'x-tvbox-password': 'tvbox-secret' },
+          headers: { 'x-tvbox-password': TVBOX_PASSWORD },
         })
       );
       expect(response.status).toBe(401);
@@ -149,7 +212,7 @@ describe('/api/tvbox/config', () => {
 
     const response = await GET(
       new Request('http://localhost/api/tvbox/config?token=bad', {
-        headers: { 'x-tvbox-password': 'tvbox-secret' },
+        headers: { 'x-tvbox-password': TVBOX_PASSWORD },
       }) as Request
     );
 

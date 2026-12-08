@@ -4,6 +4,10 @@ import { getVerifiedAuthInfo } from '@/lib/auth-server';
 import { getConfig } from '@/lib/config';
 import { ConfigConflictError } from '@/lib/config-snapshot';
 import { getStorage } from '@/lib/db';
+import {
+  isValidTVBoxPassword,
+  MIN_TVBOX_PASSWORD_LENGTH,
+} from '@/lib/tvbox-security';
 
 export const runtime = 'nodejs';
 
@@ -102,6 +106,25 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    const currentTVBoxPassword = adminConfig.SiteConfig.TVBoxPassword || '';
+    const finalTVBoxEnabled =
+      TVBoxEnabled ?? (adminConfig.SiteConfig.TVBoxEnabled === true);
+    const finalTVBoxPassword = TVBoxPassword ?? currentTVBoxPassword;
+    const changedToWeakPassword =
+      TVBoxPassword !== undefined &&
+      TVBoxPassword !== currentTVBoxPassword &&
+      TVBoxPassword !== '' &&
+      !isValidTVBoxPassword(TVBoxPassword);
+    if (
+      changedToWeakPassword ||
+      (finalTVBoxEnabled && !isValidTVBoxPassword(finalTVBoxPassword))
+    ) {
+      return NextResponse.json(
+        { error: `TVBox 密碼至少需要 ${MIN_TVBOX_PASSWORD_LENGTH} 個字符` },
+        { status: 400 }
+      );
+    }
+
     // 更新緩存中的站點設置
     adminConfig.SiteConfig = {
       ...adminConfig.SiteConfig,
@@ -118,8 +141,8 @@ export async function POST(request: NextRequest) {
       DisableYellowFilter,
       DanmakuApiBaseUrl:
         DanmakuApiBaseUrl ?? adminConfig.SiteConfig.DanmakuApiBaseUrl,
-      TVBoxEnabled: TVBoxEnabled ?? adminConfig.SiteConfig.TVBoxEnabled,
-      TVBoxPassword: TVBoxPassword ?? adminConfig.SiteConfig.TVBoxPassword,
+      TVBoxEnabled: finalTVBoxEnabled,
+      TVBoxPassword: finalTVBoxPassword,
       PlaybackSaveInterval:
         PlaybackSaveInterval ?? adminConfig.SiteConfig.PlaybackSaveInterval,
     };

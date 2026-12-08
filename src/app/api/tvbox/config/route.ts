@@ -2,8 +2,14 @@ import { NextResponse } from 'next/server';
 
 import { isUserSessionCurrent } from '@/lib/auth-server';
 import { getAvailableApiSites, getConfig } from '@/lib/config';
+import { enforceCredentialRateLimit } from '@/lib/credential-rate-limit';
 import { getRequestOrigin } from '@/lib/request-origin';
 import { verifyTVBoxTokenPayload } from '@/lib/tvbox-auth';
+import {
+  getTVBoxAccessConfig,
+  isValidTVBoxPassword,
+  verifyTVBoxPassword,
+} from '@/lib/tvbox-security';
 
 export const runtime = 'nodejs';
 
@@ -14,6 +20,9 @@ export const runtime = 'nodejs';
  */
 export async function GET(request: Request) {
   try {
+    const rateLimitResponse = await enforceCredentialRateLimit(request);
+    if (rateLimitResponse) return rateLimitResponse;
+
     const url = new URL(request.url);
     const allowQueryPassword =
       process.env.TVBOX_ALLOW_QUERY_PASSWORD === 'true';
@@ -59,22 +68,20 @@ export async function GET(request: Request) {
       }
     }
 
-    const enabled =
-      storageType === 'localstorage'
-        ? process.env.TVBOX_ENABLED == null
-          ? true
-          : String(process.env.TVBOX_ENABLED).toLowerCase() === 'true'
-        : adminConfig.SiteConfig.TVBoxEnabled === true;
-    const password =
-      storageType === 'localstorage'
-        ? process.env.PASSWORD || ''
-        : adminConfig.SiteConfig.TVBoxPassword || '';
+    const { enabled, password } = getTVBoxAccessConfig(adminConfig);
 
     if (!enabled) {
       return NextResponse.json({ error: 'TVBox 接口未開啟' }, { status: 403 });
     }
 
-    if (!password || inputPassword !== password) {
+    if (!isValidTVBoxPassword(password)) {
+      return NextResponse.json(
+        { error: 'TVBox 密碼配置無效' },
+        { status: 503 }
+      );
+    }
+
+    if (!verifyTVBoxPassword(inputPassword, password)) {
       return NextResponse.json({ error: '密碼錯誤或未提供' }, { status: 401 });
     }
 

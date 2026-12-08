@@ -10,31 +10,56 @@
       // 用於在主頁面和 Service Worker 之間傳遞消息
 
       if ('serviceWorker' in navigator) {
+        const expectedOrigin = window.location.origin;
+        const expectedSource =
+          window.opener || (window.parent !== window ? window.parent : null);
+
         // 先設置消息處理器，再註冊 Service Worker
         let serviceWorkerReady = false;
         const pendingMessages = []; // 消息隊列
 
-        window.onmessage = (evt) => {
-          // 過濾掉瀏覽器插件的消息
-          if (evt.data && typeof evt.data === 'object') {
-            // 檢查是否是我們的消息（包含 transferringReadable 或 pathname）
-            if (
-              evt.data.transferringReadable !== undefined ||
-              evt.data.pathname
-            ) {
-              if (!serviceWorkerReady) {
-                pendingMessages.push({ data: evt.data, ports: evt.ports });
-                return;
-              }
+        const isDownloadRequest = (data, ports) => {
+          return (
+            data &&
+            typeof data === 'object' &&
+            typeof data.transferringReadable === 'boolean' &&
+            typeof data.filename === 'string' &&
+            /^(?:[A-Za-z0-9!._~-]|%[0-9A-Fa-f]{2})+$/.test(data.filename) &&
+            ports.length === 1
+          );
+        };
 
-              if (navigator.serviceWorker.controller) {
-                navigator.serviceWorker.controller.postMessage(
-                  evt.data,
-                  evt.ports
-                );
-              }
-            }
+        const createDownloadCapability = () => {
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          return Array.from(bytes, (byte) =>
+            byte.toString(16).padStart(2, '0')
+          ).join('');
+        };
+
+        const forwardToServiceWorker = (data, ports) => {
+          if (!navigator.serviceWorker.controller) return;
+
+          navigator.serviceWorker.controller.postMessage(
+            { ...data, capability: createDownloadCapability() },
+            ports
+          );
+        };
+
+        window.onmessage = (evt) => {
+          if (
+            evt.origin !== expectedOrigin ||
+            evt.source !== expectedSource ||
+            !isDownloadRequest(evt.data, evt.ports)
+          ) {
+            return;
           }
+
+          if (!serviceWorkerReady) {
+            pendingMessages.push({ data: evt.data, ports: evt.ports });
+            return;
+          }
+
+          forwardToServiceWorker(evt.data, evt.ports);
         };
 
         navigator.serviceWorker
@@ -49,18 +74,16 @@
             // 處理隊列中的消息
             if (pendingMessages.length > 0) {
               pendingMessages.forEach((msg) => {
-                if (navigator.serviceWorker.controller) {
-                  navigator.serviceWorker.controller.postMessage(
-                    msg.data,
-                    msg.ports
-                  );
-                }
+                forwardToServiceWorker(msg.data, msg.ports);
               });
               pendingMessages.length = 0; // 清空隊列
             }
 
             // 現在才發送 ready 信號
-            window.parent.postMessage('stream-saver-ready', '*');
+            expectedSource?.postMessage(
+              'stream-saver-ready',
+              expectedOrigin
+            );
           })
           .catch((err) => {
             console.error('Service Worker registration failed:', err);

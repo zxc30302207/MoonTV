@@ -22,10 +22,12 @@ beforeEach(() => {
   mockAuth.mockResolvedValue({ username: 'alice' });
   global.fetch = jest.fn().mockResolvedValue(new Response('{}'));
 });
-async function get(path: string[]) {
+async function get(path: string[], search = '') {
   const { GET } = await import('./route');
   return GET(
-    new Request(`https://site.example/api/danmaku/${path.join('/')}`) as never,
+    new Request(
+      `https://site.example/api/danmaku/${path.join('/')}${search}`
+    ) as never,
     { params: Promise.resolve({ path }) }
   );
 }
@@ -43,6 +45,58 @@ test('known search routes retain signed upstream headers', async () => {
   expect(fetch).toHaveBeenCalledWith(
     expect.stringContaining('/api/v2/search/anime'),
     expect.objectContaining({ headers: { 'x-test': 'signed' } })
+  );
+});
+test('rejects supplier HTML instead of serving it as same-origin content', async () => {
+  (fetch as jest.Mock).mockResolvedValue(
+    new Response('<b>Sample document</b>', {
+      headers: { 'content-type': 'text/html' },
+    })
+  );
+
+  const response = await get(['api', 'v2', 'search', 'anime']);
+
+  expect(response.status).toBe(502);
+});
+test('freshly serializes JSON with fixed inert response headers', async () => {
+  (fetch as jest.Mock).mockResolvedValue(
+    new Response(' { "animes": [] } ', {
+      headers: { 'content-type': 'text/html' },
+    })
+  );
+
+  const response = await get(['api', 'v2', 'search', 'anime']);
+
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe('{"animes":[]}');
+  expect(response.headers.get('Content-Type')).toBe(
+    'application/json; charset=utf-8'
+  );
+  expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+  expect(response.headers.get('Content-Security-Policy')).toBe(
+    "sandbox; default-src 'none'"
+  );
+  expect(response.headers.get('Content-Disposition')).toBe('attachment');
+});
+test('preserves valid XML comments through the catch-all route', async () => {
+  (fetch as jest.Mock).mockResolvedValue(
+    new Response(
+      '<i><d p="1,1,25,16777215,0,0,user,1">A &amp; B</d></i>',
+      { headers: { 'content-type': 'text/html' } }
+    )
+  );
+
+  const response = await get(
+    ['api', 'v2', 'comment', '123'],
+    '?format=xml'
+  );
+
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe(
+    '<?xml version="1.0" encoding="UTF-8"?><i><d p="1,1,25,16777215,0,0,user,1">A &amp; B</d></i>'
+  );
+  expect(response.headers.get('Content-Type')).toBe(
+    'application/xml; charset=utf-8'
   );
 });
 test('oversized async upstream body is caught and mapped to a bounded failure', async () => {

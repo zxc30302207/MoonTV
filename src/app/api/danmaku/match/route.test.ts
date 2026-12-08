@@ -124,6 +124,27 @@ describe('/api/danmaku/match', () => {
       })
     );
     expect(json).toEqual({ matches: [] });
+    expect(response.headers.get('Content-Type')).toBe(
+      'application/json; charset=utf-8'
+    );
+  });
+
+  it('rejects supplier HTML instead of serving it as match JSON', async () => {
+    global.fetch = jest.fn(async () => {
+      return new Response('<b>Sample document</b>', {
+        headers: { 'content-type': 'text/html' },
+      });
+    }) as unknown as typeof fetch;
+
+    const { POST } = await import('./route');
+    const response = await POST(
+      new Request('http://localhost/api/danmaku/match', {
+        method: 'POST',
+        body: JSON.stringify({ fileName: '波波 S01E01' }),
+      }) as unknown as NextRequest
+    );
+
+    expect(response.status).toBe(502);
   });
 
   it('does not require dandanplay credentials for the default upstream', async () => {

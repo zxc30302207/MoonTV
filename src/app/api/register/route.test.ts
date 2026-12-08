@@ -4,6 +4,7 @@ const mockSetCachedConfig = jest.fn();
 const mockRegister = jest.fn();
 const mockAppend = jest.fn();
 const mockSave = jest.fn();
+const mockRateLimit = jest.fn(() => ({ allowed: true }));
 jest.mock('@/lib/config', () => ({
   getConfig: mockGetConfig,
   setCachedConfig: mockSetCachedConfig,
@@ -26,8 +27,7 @@ jest.mock('@/lib/auth-server', () => ({
   getAuthSignaturePayload: () => 'payload',
 }));
 jest.mock('@/lib/rate-limit', () => ({
-  getClientIp: () => 'test',
-  rateLimit: () => ({ allowed: true }),
+  rateLimitTrustedClient: mockRateLimit,
   getRateLimitHeaders: () => ({}),
 }));
 
@@ -68,6 +68,19 @@ describe('registration concurrency', () => {
       })
     );
   }
+  it(
+    'fails closed before registration when the trusted-client limiter is unavailable',
+    async () => {
+      mockRateLimit.mockReturnValueOnce({
+        allowed: false,
+        unavailable: true,
+      } as never);
+      const response = await register();
+      expect(response.status).toBe(503);
+      expect(mockGetConfig).not.toHaveBeenCalled();
+      expect(mockRegister).not.toHaveBeenCalled();
+    }
+  );
   it('atomically creates membership and credentials without a separate config reservation', async () => {
     const response = await register();
     expect(response.status).toBe(200);

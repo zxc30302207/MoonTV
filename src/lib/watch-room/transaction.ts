@@ -1,22 +1,32 @@
 import { createClient } from '@supabase/supabase-js';
 
+import {
+  createWatchRoomLifecycle,
+  isWatchRoomLifecycle,
+  WATCH_ROOM_STATE_KEY,
+} from './state';
 import { MemoryEntry, MemoryRoomStore, RoomStore } from './store';
 
 type Snapshot = ReturnType<MemoryRoomStore['snapshot']>;
 interface State {
   revision: number;
   rooms: Snapshot;
+  lifecycle?: string;
 }
-const STATE_KEY = 'watch-room:state:v1';
 const MAX_STATE_BYTES = 4 * 1024 * 1024;
 let localQueue: Promise<unknown> = Promise.resolve();
+
+interface RoomTransactionOptions {
+  beforeCommit?: () => Promise<boolean>;
+}
 
 /** One compare-and-swap covers the entire action, including events and presence.
  * Uses the existing server-only KV table; never falls back to process-local data
  * when Supabase is configured. Bounded for small private deployments.
  */
 export async function roomTransaction<T>(
-  action: (store: RoomStore) => Promise<T>
+  action: (store: RoomStore) => Promise<T>,
+  options: RoomTransactionOptions = {}
 ): Promise<T> {
   if (process.env.NEXT_PUBLIC_STORAGE_TYPE !== 'supabase') {
     const pending = localQueue.then(async () => {
@@ -48,14 +58,16 @@ export async function roomTransaction<T>(
     const { data, error } = await client
       .from(table)
       .select('value')
-      .eq('key', STATE_KEY)
+      .eq('key', WATCH_ROOM_STATE_KEY)
       .maybeSingle();
     if (error) throw new Error('無法讀取觀影室');
     const previous = (data?.value ?? null) as State | null;
     if (
       previous &&
       (!Array.isArray(previous.rooms) ||
-        !Number.isSafeInteger(previous.revision))
+        !Number.isSafeInteger(previous.revision) ||
+        (previous.lifecycle !== undefined &&
+          !isWatchRoomLifecycle(previous.lifecycle)))
     )
       throw new Error('觀影室資料無效');
     const snapshot: Snapshot = JSON.parse(
@@ -72,14 +84,19 @@ export async function roomTransaction<T>(
     const rooms = store.snapshot();
     if (previous && JSON.stringify(rooms) === JSON.stringify(previous.rooms))
       return result;
-    const next: State = { revision: (previous?.revision || 0) + 1, rooms };
+    if (options.beforeCommit && !(await options.beforeCommit())) continue;
+    const next: State = {
+      revision: (previous?.revision || 0) + 1,
+      rooms,
+      lifecycle: previous?.lifecycle || createWatchRoomLifecycle(),
+    };
     if (
       new TextEncoder().encode(JSON.stringify(next)).byteLength >
       MAX_STATE_BYTES
     )
       throw new Error('觀影室儲存已達上限');
     const row = {
-      key: STATE_KEY,
+      key: WATCH_ROOM_STATE_KEY,
       value: next,
       updated_at: new Date().toISOString(),
     };
@@ -88,12 +105,15 @@ export async function roomTransaction<T>(
       if (!insertError) return result;
       if (insertError.code !== '23505') throw new Error('無法儲存觀影室');
     } else {
-      const { data: updated, error: updateError } = await client
+      let update = client
         .from(table)
         .update(row)
-        .eq('key', STATE_KEY)
-        .eq('value->>revision', String(previous.revision))
-        .select('key');
+        .eq('key', WATCH_ROOM_STATE_KEY)
+        .eq('value->>revision', String(previous.revision));
+      update = previous.lifecycle
+        ? update.eq('value->>lifecycle', previous.lifecycle)
+        : update.is('value->>lifecycle', null);
+      const { data: updated, error: updateError } = await update.select('key');
       if (updateError) throw new Error('無法儲存觀影室');
       if (updated?.length) return result;
     }

@@ -4,7 +4,10 @@ import { generateSignature } from '@/lib/auth-crypto';
 import { getAuthSignaturePayload } from '@/lib/auth-server';
 import { getConfig, setCachedConfig } from '@/lib/config';
 import { db, getStorage } from '@/lib/db';
-import { getClientIp, getRateLimitHeaders, rateLimit } from '@/lib/rate-limit';
+import {
+  getRateLimitHeaders,
+  rateLimitTrustedClient,
+} from '@/lib/rate-limit';
 import { normalizeUsername } from '@/lib/username';
 
 export const runtime = 'nodejs';
@@ -60,7 +63,15 @@ async function generateAuthCookie(
 
 export async function POST(req: NextRequest) {
   try {
-    const rateLimitResult = await rateLimit(getClientIp(req), {
+    // localstorage mode has no registration path to protect or expose.
+    if (STORAGE_TYPE === 'localstorage') {
+      return NextResponse.json(
+        { error: '當前模式不支持註冊' },
+        { status: 400 }
+      );
+    }
+
+    const rateLimitResult = await rateLimitTrustedClient(req, {
       limit: 5,
       windowMs: 60_000,
       prefix: 'register',
@@ -76,14 +87,6 @@ export async function POST(req: NextRequest) {
           status: rateLimitResult.unavailable ? 503 : 429,
           headers: getRateLimitHeaders(rateLimitResult),
         }
-      );
-    }
-
-    // localstorage 模式下不支持註冊
-    if (STORAGE_TYPE === 'localstorage') {
-      return NextResponse.json(
-        { error: '當前模式不支持註冊' },
-        { status: 400 }
       );
     }
 

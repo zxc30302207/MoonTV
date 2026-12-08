@@ -4,6 +4,12 @@ import { Download } from 'lucide-react';
 import Link from 'next/link';
 import { memo, useEffect, useState } from 'react';
 
+import { getCachedAuthInfo } from '@/lib/auth-client';
+import {
+  getDownloadOwnerNamespace,
+  readDownloadTasks,
+} from '@/lib/download-storage';
+
 import { BackButton } from './BackButton';
 import { useSite } from './SiteProvider';
 import { ThemeToggle } from './ThemeToggle';
@@ -23,7 +29,8 @@ const MobileHeader = ({ showBackButton = false }: MobileHeaderProps) => {
   useEffect(() => {
     const updateTaskCount = () => {
       if (typeof window !== 'undefined') {
-        const saved = localStorage.getItem('downloadTasks');
+        const namespace = getDownloadOwnerNamespace(getCachedAuthInfo());
+        const saved = namespace ? readDownloadTasks(namespace) : null;
         if (saved) {
           try {
             const tasks = JSON.parse(saved);

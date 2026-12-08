@@ -47,6 +47,11 @@ const GlobalDownloadManager = () => {
         setQueuedTasks((prev) => [...prev, customEvent.detail]);
       }
     };
+    const handleLogout = () => {
+      setManagerReady(false);
+      setQueuedTasks([]);
+      setShowDownloadManager(false);
+    };
 
     if (idleWindow.requestIdleCallback) {
       idleHandle = idleWindow.requestIdleCallback(preloadManager, {
@@ -61,6 +66,7 @@ const GlobalDownloadManager = () => {
       'addDownloadTask',
       handleAddTaskEvent as EventListener
     );
+    window.addEventListener('moontv:logout', handleLogout);
 
     return () => {
       if (idleHandle !== null && idleWindow.cancelIdleCallback) {
@@ -74,6 +80,7 @@ const GlobalDownloadManager = () => {
         'addDownloadTask',
         handleAddTaskEvent as EventListener
       );
+      window.removeEventListener('moontv:logout', handleLogout);
     };
   }, [managerReady]);
 

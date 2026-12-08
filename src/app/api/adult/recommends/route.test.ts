@@ -5,6 +5,7 @@ import type { NextRequest } from 'next/server';
 const mockGetConfig = jest.fn();
 const mockGetAvailableApiSites = jest.fn();
 const mockGetVerifiedAuthInfo = jest.fn();
+const mockSafeFetch = jest.fn();
 
 jest.mock('@/lib/config', () => ({
   ADULT_SOURCE_KEYS: new Set(['dnzzy', 'yutu']),
@@ -22,10 +23,9 @@ jest.mock('@/lib/config', () => ({
 jest.mock('@/lib/auth-server', () => ({
   getVerifiedAuthInfo: mockGetVerifiedAuthInfo,
 }));
+jest.mock('@/lib/url-safety', () => ({ safeFetch: mockSafeFetch }));
 
 describe('/api/adult/recommends', () => {
-  const originalFetch = global.fetch;
-
   beforeAll(() => {
     const { MessageChannel, MessagePort } = require('worker_threads');
     Object.assign(globalThis, { MessageChannel, MessagePort });
@@ -35,6 +35,7 @@ describe('/api/adult/recommends', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockSafeFetch.mockReset();
     mockGetVerifiedAuthInfo.mockResolvedValue({
       username: 'adult-user',
       role: 'user',
@@ -56,10 +57,6 @@ describe('/api/adult/recommends', () => {
         api: 'https://normal.example/api',
       },
     ]);
-  });
-
-  afterEach(() => {
-    global.fetch = originalFetch;
   });
 
   it('returns an empty list when adult access is disabled', async () => {
@@ -86,8 +83,8 @@ describe('/api/adult/recommends', () => {
 
   it('loads a selected adult source with the requested page', async () => {
     mockGetConfig.mockResolvedValue(createConfig(true));
-    global.fetch = jest.fn(async () => {
-      return new Response(
+    mockSafeFetch.mockResolvedValue(
+      new Response(
         JSON.stringify({
           pagecount: 3,
           list: [
@@ -100,8 +97,8 @@ describe('/api/adult/recommends', () => {
             },
           ],
         })
-      );
-    }) as unknown as typeof fetch;
+      )
+    );
 
     const { GET } = await import('./route');
     const response = await GET(
@@ -111,7 +108,7 @@ describe('/api/adult/recommends', () => {
     );
     const json = await response.json();
 
-    expect(global.fetch).toHaveBeenCalledWith(
+    expect(mockSafeFetch).toHaveBeenCalledWith(
       'https://dnz.example/api?ac=videolist&pg=2',
       expect.objectContaining({
         headers: {
@@ -147,7 +144,6 @@ describe('/api/adult/recommends', () => {
         grants: [],
       },
     });
-    global.fetch = jest.fn() as unknown as typeof fetch;
 
     const { GET } = await import('./route');
     const response = await GET(
@@ -164,7 +160,7 @@ describe('/api/adult/recommends', () => {
       list: [],
       adultAuthorized: false,
     });
-    expect(global.fetch).not.toHaveBeenCalled();
+    expect(mockSafeFetch).not.toHaveBeenCalled();
     expect(mockGetAvailableApiSites).not.toHaveBeenCalled();
   });
 
@@ -172,7 +168,7 @@ describe('/api/adult/recommends', () => {
     const { fetchAdultRecommendations } = await import(
       '@/lib/adult-recommendations'
     );
-    const fetcher = jest.fn(async (url: string) => {
+    mockSafeFetch.mockImplementation(async (url: string) => {
       const isDnz = url.includes('dnz.example');
       return new Response(
         JSON.stringify({
@@ -188,7 +184,7 @@ describe('/api/adult/recommends', () => {
               ],
         })
       );
-    }) as unknown as typeof fetch;
+    });
 
     const result = await fetchAdultRecommendations(
       [
@@ -203,8 +199,7 @@ describe('/api/adult/recommends', () => {
           api: 'https://yutu.example/api',
         },
       ],
-      { page: 1, limit: 3 },
-      fetcher
+      { page: 1, limit: 3 }
     );
 
     expect(result.list.map((item) => `${item.source}:${item.id}`)).toEqual([
@@ -231,23 +226,19 @@ describe('/api/adult/recommends', () => {
         api: 'https://yutu.example/api',
       },
     ];
-    const createFetcher = () =>
-      jest.fn(async (url: string) => {
-        return new Response(
-          JSON.stringify({
-            pagecount: 10,
-            list: [
-              {
-                vod_id: url,
-                vod_name: url,
-              },
-            ],
-          })
-        );
-      }) as unknown as jest.MockedFunction<typeof fetch>;
-
-    const todayFetcher = createFetcher();
-    const tomorrowFetcher = createFetcher();
+    mockSafeFetch.mockImplementation(async (url: string) => {
+      return new Response(
+        JSON.stringify({
+          pagecount: 10,
+          list: [
+            {
+              vod_id: url,
+              vod_name: url,
+            },
+          ],
+        })
+      );
+    });
 
     await fetchAdultRecommendations(
       sources,
@@ -256,9 +247,10 @@ describe('/api/adult/recommends', () => {
         limit: 4,
         rotationSeed: '2026-05-11',
         dailyPageWindow: 5,
-      },
-      todayFetcher
+      }
     );
+    const todayUrls = mockSafeFetch.mock.calls.map(([url]) => String(url));
+    mockSafeFetch.mockClear();
     await fetchAdultRecommendations(
       sources,
       {
@@ -266,12 +258,10 @@ describe('/api/adult/recommends', () => {
         limit: 4,
         rotationSeed: '2026-05-12',
         dailyPageWindow: 5,
-      },
-      tomorrowFetcher
+      }
     );
 
-    const todayUrls = todayFetcher.mock.calls.map(([url]) => String(url));
-    const tomorrowUrls = tomorrowFetcher.mock.calls.map(([url]) => String(url));
+    const tomorrowUrls = mockSafeFetch.mock.calls.map(([url]) => String(url));
 
     expect(getDailyAdultRefreshKey(new Date('2026-05-10T16:30:00Z'))).toBe(
       '2026-05-11'
@@ -285,13 +275,13 @@ describe('/api/adult/recommends', () => {
     const { fetchAdultRecommendations } = await import(
       '@/lib/adult-recommendations'
     );
-    const fetcher = jest.fn(async () => {
+    mockSafeFetch.mockImplementation(async () => {
       return new Response(
         JSON.stringify({
           list: [{ vod_id: '1', vod_name: 'No Pagecount' }],
         })
       );
-    }) as unknown as typeof fetch;
+    });
 
     const result = await fetchAdultRecommendations(
       [
@@ -301,12 +291,11 @@ describe('/api/adult/recommends', () => {
           api: 'https://dnz.example/api',
         },
       ],
-      { page: 5, limit: 3 },
-      fetcher
+      { page: 5, limit: 3 }
     );
 
     expect(result.hasMore).toBe(true);
-    expect(fetcher).toHaveBeenCalledWith(
+    expect(mockSafeFetch).toHaveBeenCalledWith(
       'https://dnz.example/api?ac=videolist&pg=5',
       expect.any(Object)
     );

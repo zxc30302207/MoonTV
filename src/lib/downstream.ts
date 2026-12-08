@@ -1,7 +1,9 @@
+import { readBoundedText } from '@/lib/bounded-response';
 import { API_CONFIG, ApiSite, getConfig } from '@/lib/config';
 import { cleanM3U8Url, isDirectM3U8Url } from '@/lib/playback-url';
 import { getFallbackSearchQuery } from '@/lib/search-title';
 import { SearchResult } from '@/lib/types';
+import { safeFetch } from '@/lib/url-safety';
 import { cleanHtmlTags } from '@/lib/utils';
 
 interface ApiSearchItem {
@@ -22,6 +24,36 @@ interface ApiSearchResponse {
   list?: unknown[];
   pagecount?: number;
 }
+
+export type SearchPageBudget = () => boolean;
+
+export class SearchPageBudgetExceededError extends Error {
+  constructor() {
+    super('搜索頁數超出限制');
+    this.name = 'SearchPageBudgetExceededError';
+  }
+}
+
+function consumeSearchPage(budget?: SearchPageBudget): void {
+  if (budget && !budget()) {
+    throw new SearchPageBudgetExceededError();
+  }
+}
+
+const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_HTML_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_SEARCH_PAGES = 10;
+const MAX_RESULTS_PER_PAGE = 100;
+const MAX_EPISODES = 1000;
+const MAX_SOURCE_GROUPS = 20;
+const MAX_ID_LENGTH = 512;
+const MAX_TITLE_LENGTH = 512;
+const MAX_URL_LENGTH = 4096;
+const MAX_METADATA_LENGTH = 2048;
+const MAX_DESCRIPTION_LENGTH = 256 * 1024;
+const MAX_PLAY_URL_LENGTH = 512 * 1024;
+
+class DownstreamDataLimitError extends Error {}
 
 // 匹配 m3u8 連結
 const M3U8_PATTERN = /https?:\/\/[^"'\s<>]+?\.m3u8(?:[?#][^"'\s<>]*)?/gi;
@@ -47,31 +79,76 @@ function splitEpisodeEntries(source: string): string[] {
 }
 
 function extractM3U8Urls(content: string): string[] {
-  return Array.from(content.matchAll(M3U8_PATTERN), ([url]) =>
-    cleanM3U8Url(url)
-  ).filter(isPlayableM3U8Url);
+  const urls: string[] = [];
+  M3U8_PATTERN.lastIndex = 0;
+  try {
+    let match: RegExpExecArray | null;
+    while ((match = M3U8_PATTERN.exec(content))) {
+      const url = cleanM3U8Url(match[0]);
+      if (!isPlayableM3U8Url(url)) continue;
+      if (url.length > MAX_URL_LENGTH || urls.length >= MAX_EPISODES) {
+        throw new DownstreamDataLimitError('上游分集資料超過限制');
+      }
+      urls.push(url);
+    }
+  } finally {
+    M3U8_PATTERN.lastIndex = 0;
+  }
+  return urls;
 }
 
-/** 包裝 fetch：加入逾時與網路錯誤分類 */
+interface BoundedResponse {
+  ok: boolean;
+  status: number;
+  body: string;
+}
+
+function normalizeTimeout(timeout?: number): number {
+  return Number.isFinite(timeout) && Number(timeout) > 0
+    ? Math.min(Number(timeout), 120000)
+    : 30000;
+}
+
+/** 包裝 fetch：將同一逾時預算覆蓋回應標頭與有界內容讀取。 */
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
-  timeout = 30000
-): Promise<Response> {
+  timeout = 30000,
+  maxBytes = MAX_JSON_RESPONSE_BYTES
+): Promise<BoundedResponse> {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (options.signal?.aborted) abort();
   options.signal?.addEventListener('abort', abort, { once: true });
-  const timeoutMs =
-    Number.isFinite(timeout) && timeout > 0 ? Math.min(timeout, 120000) : 30000;
+  const timeoutMs = normalizeTimeout(timeout);
+  const deadline = Date.now() + timeoutMs;
   const timeoutId = setTimeout(abort, timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const response = await safeFetch(
+      url,
+      { ...options, signal: controller.signal },
+      { timeoutMs }
+    );
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return { ok: false, status: response.status, body: '' };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      abort();
+      void response.body?.cancel().catch(() => undefined);
+      throw new DOMException('請求超時', 'AbortError');
+    }
+    const body = await readBoundedText(response, maxBytes, remaining);
+    return { ok: true, status: response.status, body };
   } catch (error: unknown) {
     // 區分超時錯誤和網絡錯誤
     const err = error as Error;
-    if (err.name === 'AbortError') {
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') {
       throw new Error('請求超時');
+    } else if (err.message?.includes('大小限制')) {
+      throw new Error('回應內容過大');
     } else if (
       err.message?.includes('Failed to fetch') ||
       err.message?.includes('fetch failed') ||
@@ -103,12 +180,22 @@ export function parseEpisodes(
   // 1. 優先解析 vod_play_url
   if (vod_play_url) {
     const sources = vod_play_url.split('$$$');
+    if (sources.length > MAX_SOURCE_GROUPS) {
+      throw new DownstreamDataLimitError('上游播放源超過數量限制');
+    }
     sources.forEach((source) => {
       const currentEpisodes: string[] = [];
       const currentTitles: string[] = [];
 
-      splitEpisodeEntries(source).forEach((entry) => {
+      const entries = splitEpisodeEntries(source);
+      if (entries.length > MAX_EPISODES) {
+        throw new DownstreamDataLimitError('上游分集資料超過限制');
+      }
+      entries.forEach((entry) => {
         const { title, url } = parseEpisodeEntry(entry);
+        if (title.length > MAX_TITLE_LENGTH || url.length > MAX_URL_LENGTH) {
+          throw new DownstreamDataLimitError('上游分集資料超過限制');
+        }
         if (isPlayableM3U8Url(url)) {
           currentTitles.push(title);
           currentEpisodes.push(url);
@@ -144,6 +231,25 @@ function mapItemToResult(
   if (!item || typeof item !== 'object') return null;
 
   const raw = item as Partial<ApiSearchItem>;
+  const boundedFields: [unknown, number][] = [
+    [raw.vod_id, MAX_ID_LENGTH],
+    [raw.vod_name, MAX_TITLE_LENGTH],
+    [raw.vod_pic, MAX_URL_LENGTH],
+    [raw.vod_remarks, MAX_METADATA_LENGTH],
+    [raw.vod_class, MAX_METADATA_LENGTH],
+    [raw.vod_year, MAX_METADATA_LENGTH],
+    [raw.vod_content, MAX_DESCRIPTION_LENGTH],
+    [raw.vod_play_url, MAX_PLAY_URL_LENGTH],
+    [raw.type_name, MAX_METADATA_LENGTH],
+  ];
+  if (
+    boundedFields.some(
+      ([value, maxLength]) =>
+        typeof value === 'string' && value.length > maxLength
+    )
+  ) {
+    return null;
+  }
   if (
     raw.vod_id === undefined ||
     raw.vod_id === null ||
@@ -155,10 +261,17 @@ function mapItemToResult(
   const title = typeof raw.vod_name === 'string' ? raw.vod_name.trim() : '';
   if (!title) return null;
 
-  const { episodes, titles } = parseEpisodes(
-    typeof raw.vod_play_url === 'string' ? raw.vod_play_url : undefined,
-    typeof raw.vod_content === 'string' ? raw.vod_content : undefined
-  );
+  let episodes: string[];
+  let titles: string[];
+  try {
+    ({ episodes, titles } = parseEpisodes(
+      typeof raw.vod_play_url === 'string' ? raw.vod_play_url : undefined,
+      typeof raw.vod_content === 'string' ? raw.vod_content : undefined
+    ));
+  } catch (error) {
+    if (error instanceof DownstreamDataLimitError) return null;
+    throw error;
+  }
 
   return {
     id: String(raw.vod_id),
@@ -188,6 +301,9 @@ function mapItemsToResults(
   apiSite: ApiSite,
   apiName: string
 ): SearchResult[] {
+  if (items.length > MAX_RESULTS_PER_PAGE) {
+    throw new DownstreamDataLimitError('上游搜尋結果超過數量限制');
+  }
   const results: SearchResult[] = [];
   for (const item of items) {
     const mapped = mapItemToResult(item, apiSite, apiName);
@@ -202,7 +318,8 @@ export async function* searchFromApiStream(
   query: string,
   parallel = true,
   timeout?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  pageBudget?: SearchPageBudget
 ): AsyncGenerator<SearchResult[], void, unknown> {
   if (signal?.aborted) return;
   // Normalize only the upstream keyword; callers retain the full query for matching.
@@ -214,7 +331,8 @@ export async function* searchFromApiStream(
     searchQuery,
     parallel,
     timeout,
-    signal
+    signal,
+    pageBudget
   )) {
     if (signal?.aborted) return;
     const results = page.filter((result) => {
@@ -233,16 +351,24 @@ async function* searchApiQuery(
   query: string,
   parallel = true,
   timeout?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  pageBudget?: SearchPageBudget
 ): AsyncGenerator<SearchResult[], void, unknown> {
   if (signal?.aborted) return;
+  const deadline = Date.now() + normalizeTimeout(timeout);
+  const remainingTimeout = () => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('請求超時');
+    return remaining;
+  };
   const apiUrl =
     apiSite.api + API_CONFIG.search.path + encodeURIComponent(query);
 
+  consumeSearchPage(pageBudget);
   const response = await fetchWithTimeout(
     apiUrl,
     { headers: API_CONFIG.search.headers, signal },
-    timeout
+    remainingTimeout()
   );
   if (!response.ok) {
     // 不再静默当作“无结果”，让失败源显示真实原因
@@ -251,7 +377,7 @@ async function* searchApiQuery(
 
   let data: ApiSearchResponse;
   try {
-    data = (await response.json()) as ApiSearchResponse;
+    data = JSON.parse(response.body) as ApiSearchResponse;
   } catch {
     throw new Error('回應格式錯誤');
   }
@@ -264,9 +390,18 @@ async function* searchApiQuery(
 
   // 分頁
   const { SiteConfig } = await getConfig();
-  const maxPages = SiteConfig.SearchDownstreamMaxPage;
-  const pageCount = data.pagecount || 1;
-  const pagesToFetch = Math.min(pageCount, maxPages);
+  const configuredPages = Number.isFinite(SiteConfig.SearchDownstreamMaxPage)
+    ? Math.max(1, Math.floor(SiteConfig.SearchDownstreamMaxPage))
+    : 1;
+  const pageCount =
+    typeof data.pagecount === 'number' && Number.isFinite(data.pagecount)
+      ? Math.max(1, Math.floor(data.pagecount))
+      : 1;
+  const pagesToFetch = Math.min(
+    pageCount,
+    configuredPages,
+    MAX_SEARCH_PAGES
+  );
 
   if (pagesToFetch > 1) {
     if (parallel) {
@@ -275,9 +410,14 @@ async function* searchApiQuery(
         page: number;
         results: SearchResult[];
       } | null>[] = [];
+      let budgetExceeded = false;
 
       for (let page = 2; page <= pagesToFetch; page++) {
         if (signal?.aborted) return;
+        if (pageBudget && !pageBudget()) {
+          budgetExceeded = true;
+          break;
+        }
         const pageUrl =
           apiSite.api +
           API_CONFIG.search.pagePath
@@ -288,11 +428,11 @@ async function* searchApiQuery(
           const pageRes = await fetchWithTimeout(
             pageUrl,
             { headers: API_CONFIG.search.headers, signal },
-            timeout
+            remainingTimeout()
           );
           if (!pageRes.ok) return null;
 
-          const pageData = (await pageRes.json()) as ApiSearchResponse;
+          const pageData = JSON.parse(pageRes.body) as ApiSearchResponse;
           if (!Array.isArray(pageData?.list)) return null;
 
           const results = mapItemsToResults(
@@ -319,10 +459,14 @@ async function* searchApiQuery(
         if (signal?.aborted) return;
         yield res.results;
       }
+      if (budgetExceeded) {
+        throw new SearchPageBudgetExceededError();
+      }
     } else {
       // ------------------ 順序模式 ------------------
       for (let page = 2; page <= pagesToFetch; page++) {
         if (signal?.aborted) return;
+        consumeSearchPage(pageBudget);
         const pageUrl =
           apiSite.api +
           API_CONFIG.search.pagePath
@@ -333,11 +477,11 @@ async function* searchApiQuery(
           const pageRes = await fetchWithTimeout(
             pageUrl,
             { headers: API_CONFIG.search.headers, signal },
-            timeout
+            remainingTimeout()
           );
           if (!pageRes.ok) continue;
 
-          const pageData = (await pageRes.json()) as ApiSearchResponse;
+          const pageData = JSON.parse(pageRes.body) as ApiSearchResponse;
           if (Array.isArray(pageData?.list)) {
             const results = mapItemsToResults(
               pageData.list,
@@ -380,31 +524,19 @@ export async function getDetailFromApi(
 
   if (!response.ok) throw new Error(`詳情請求失敗: ${response.status}`);
 
-  const data = await response.json();
+  let data: ApiSearchResponse;
+  try {
+    data = JSON.parse(response.body) as ApiSearchResponse;
+  } catch {
+    throw new Error('獲取到的詳情內容無效');
+  }
   if (!Array.isArray(data?.list) || data.list.length === 0) {
     throw new Error('獲取到的詳情內容無效');
   }
 
-  const video = data.list[0];
-  const { episodes, titles } = parseEpisodes(
-    video.vod_play_url,
-    video.vod_content
-  );
-
-  return {
-    id: id.toString(),
-    title: video.vod_name,
-    poster: video.vod_pic,
-    episodes,
-    episodes_titles: titles,
-    source: apiSite.key,
-    source_name: apiSite.name,
-    class: video.vod_class,
-    year: video.vod_year?.match(/\d{4}/)?.[0] || 'unknown',
-    desc: cleanHtmlTags(video.vod_content),
-    type_name: video.type_name,
-    douban_id: video.vod_douban_id,
-  };
+  const video = mapItemToResult(data.list[0], apiSite, apiSite.name);
+  if (!video) throw new Error('獲取到的詳情內容無效');
+  return { ...video, id: id.toString() };
 }
 
 /** 特殊站點詳情處理 */
@@ -420,12 +552,13 @@ async function handleSpecialSourceDetail(
       headers: API_CONFIG.detail.headers,
       signal: options.signal,
     },
-    options.timeout
+    options.timeout,
+    MAX_HTML_RESPONSE_BYTES
   );
 
   if (!response.ok) throw new Error(`詳情頁請求失敗: ${response.status}`);
 
-  const html = await response.text();
+  const html = response.body;
 
   // 特定站點規則（優先）
   let matches: string[] = [];
@@ -458,11 +591,18 @@ async function handleSpecialSourceDetail(
   const episodes_titles = matches.map((_, i) => (i + 1).toString());
 
   const title = html.match(/<h1[^>]*>([^<]+)<\/h1>/)?.[1]?.trim() || '';
-  const desc = cleanHtmlTags(
+  const rawDesc =
     html.match(/<div[^>]*class=["']sketch["'][^>]*>([\s\S]*?)<\/div>/)?.[1] ||
-      ''
-  );
+    '';
   const cover = html.match(/(https?:\/\/[^"'\s]+?\.jpg)/)?.[0]?.trim() || '';
+  if (
+    title.length > MAX_TITLE_LENGTH ||
+    rawDesc.length > MAX_DESCRIPTION_LENGTH ||
+    cover.length > MAX_URL_LENGTH
+  ) {
+    throw new DownstreamDataLimitError('上游詳情欄位超過限制');
+  }
+  const desc = cleanHtmlTags(rawDesc);
   const year = html.match(/>(\d{4})</)?.[1] || 'unknown';
 
   return {

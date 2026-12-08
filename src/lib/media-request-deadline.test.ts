@@ -56,6 +56,57 @@ it('allows a progressing body whose total time exceeds the timeout', async () =>
   expect(jest.getTimerCount()).toBe(0);
 });
 
+it('enforces one aggregate deadline across successive operations', async () => {
+  const controller = new AbortController();
+  const deadline = new MediaRequestDeadline(controller, 100, 150);
+  const first = deadline.wait(
+    new Promise<void>((resolve) => setTimeout(resolve, 90))
+  );
+  jest.advanceTimersByTime(90);
+  await first;
+
+  const second = deadline.wait(new Promise<void>(() => undefined));
+  const assertion = expect(second).rejects.toMatchObject({
+    name: 'TimeoutError',
+  });
+  jest.advanceTimersByTime(60);
+  await assertion;
+  expect(controller.signal.aborted).toBe(true);
+});
+
+it('rejects declared and streamed bodies over the byte limit', async () => {
+  const declaredCancel = jest.fn();
+  const declared = new ReadableStream<Uint8Array>({ cancel: declaredCancel });
+  await expect(
+    new MediaRequestDeadline(new AbortController(), 100).readBody(
+      {
+        body: declared,
+        headers: { get: () => '5' },
+      } as unknown as Response,
+      4
+    )
+  ).rejects.toThrow('size limit');
+  expect(declaredCancel).toHaveBeenCalled();
+
+  const streamedCancel = jest.fn();
+  const streamed = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      streamController.enqueue(new Uint8Array(5));
+    },
+    cancel: streamedCancel,
+  });
+  await expect(
+    new MediaRequestDeadline(new AbortController(), 100).readBody(
+      {
+        body: streamed,
+        headers: { get: () => null },
+      } as unknown as Response,
+      4
+    )
+  ).rejects.toThrow('size limit');
+  expect(streamedCancel).toHaveBeenCalled();
+});
+
 it('settles an externally cancelled pending request without waiting for deadline', async () => {
   const controller = new AbortController();
   const deadline = new MediaRequestDeadline(controller, 100);

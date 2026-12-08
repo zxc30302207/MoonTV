@@ -6,6 +6,7 @@ import { readBoundedText } from '@/lib/bounded-response';
 import { configSelfCheck, getConfig } from '@/lib/config';
 import { ConfigConflictError } from '@/lib/config-snapshot';
 import { getStorage } from '@/lib/db';
+import { parseSubscriptionData } from '@/lib/subscription-data';
 import { IStorage } from '@/lib/types';
 import { assertSafeUrl, parseAllowedHosts, safeFetch } from '@/lib/url-safety';
 
@@ -16,30 +17,6 @@ type Action = 'update' | 'import' | 'check';
 
 interface BaseBody {
   action?: Action;
-}
-
-// Base58 解碼函數（使用 BigInt，邊緣運行時支持）
-function decodeBase58(str: string): string {
-  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  // @ts-expect-error BigInt is supported in edge runtime
-  let num = 0n;
-  for (const ch of str) {
-    const index = alphabet.indexOf(ch);
-    if (index === -1) throw new Error('Invalid Base58 character');
-    // @ts-expect-error BigInt is supported in edge runtime
-    num = num * 58n + BigInt(index);
-  }
-  // 轉換為字節數組
-  const bytes: number[] = [];
-  // @ts-expect-error BigInt is supported in edge runtime
-  while (num > 0n) {
-    // @ts-expect-error BigInt is supported in edge runtime
-    bytes.unshift(Number(num & 0xffn));
-    // @ts-expect-error BigInt is supported in edge runtime
-    num >>= 8n;
-  }
-  // 轉換為 UTF-8 字符串
-  return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
 // 從 URL 獲取並解析訂閱數據
@@ -75,14 +52,7 @@ async function fetchSubscriptionData(url: string): Promise<any> {
       throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     }
     const text = await readBoundedText(response, 4 * 1024 * 1024);
-    // 嘗試 Base58 解碼
-    try {
-      const decoded = decodeBase58(text);
-      return JSON.parse(decoded);
-    } catch (e) {
-      // 如果不是 Base58，直接解析為 JSON
-      return JSON.parse(text);
-    }
+    return parseSubscriptionData(text);
   } finally {
     clearTimeout(requestTimer);
   }

@@ -1,7 +1,12 @@
 /** @jest-environment node */
 import { Headers } from 'next/dist/compiled/@edge-runtime/primitives/fetch';
 
-import { getClientIp, getRateLimitHeaders, rateLimit } from './rate-limit';
+import {
+  getClientIp,
+  getRateLimitHeaders,
+  rateLimit,
+  rateLimitTrustedClient,
+} from './rate-limit';
 
 const originalEnv = process.env;
 const originalFetch = global.fetch;
@@ -81,6 +86,20 @@ test('unknown or changed scope is not accepted', async () => {
   });
   expect(fetch).not.toHaveBeenCalled();
 });
+test('douban comments use the fixed shared scope and limit', async () => {
+  (fetch as jest.Mock).mockResolvedValue({
+    ok: true,
+    json: async () => ({ ...answer, remaining: 59, limit: 60 }),
+  });
+  const result = await rateLimit('203.0.113.2', {
+    prefix: 'douban-comments',
+    limit: 60,
+    windowMs: 60_000,
+  });
+  expect(result).toMatchObject({ allowed: true, remaining: 59, limit: 60 });
+  const [, init] = (fetch as jest.Mock).mock.calls[0];
+  expect(JSON.parse(init.body).p_scope).toBe('douban-comments');
+});
 test('over limit result is distinct from unavailable', async () => {
   (fetch as jest.Mock).mockResolvedValue({
     ok: true,
@@ -114,8 +133,41 @@ test('self-hosted headers require explicit trusted ingress configuration', () =>
   delete process.env.RATE_LIMIT_TRUSTED_IP_HEADER;
   const headers = new Headers({ 'x-real-ip': '2001:0db8:0:0:0:0:0:1' });
   expect(getClientIp({ headers })).toBe('unknown');
+  process.env.RATE_LIMIT_TRUSTED_IP_HEADER = 'invalid header';
+  expect(getClientIp({ headers })).toBe('unknown');
   process.env.RATE_LIMIT_TRUSTED_IP_HEADER = 'x-real-ip';
   expect(getClientIp({ headers })).toBe('2001:db8::1');
+});
+
+test('authentication rejects unidentified clients without consuming a shared bucket', async () => {
+  delete process.env.VERCEL;
+  delete process.env.RATE_LIMIT_TRUSTED_IP_HEADER;
+  const result = await rateLimitTrustedClient(
+    { headers: new Headers() },
+    config
+  );
+  expect(result).toMatchObject({
+    allowed: false,
+    unavailable: true,
+    remaining: 0,
+  });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test('authentication retains the limiter for a trusted client identity', async () => {
+  process.env.RATE_LIMIT_TRUSTED_IP_HEADER = 'x-real-ip';
+  (fetch as jest.Mock).mockResolvedValue({
+    ok: true,
+    json: async () => answer,
+  });
+  const headers = new Headers({ 'x-real-ip': '203.0.113.1' });
+  expect(await rateLimitTrustedClient({ headers }, config)).toEqual({
+    allowed: true,
+    remaining: 9,
+    limit: 10,
+    resetAt: answer.reset_at_ms,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 test('aborts an unresponsive backend instead of allowing requests', async () => {

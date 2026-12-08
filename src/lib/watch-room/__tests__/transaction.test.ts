@@ -43,6 +43,10 @@ describe('Supabase room transaction', () => {
             filters.push([key, value]);
             return query;
           },
+          is: (key: string, value: unknown) => {
+            filters.push([key, value]);
+            return query;
+          },
           select: async () => {
             if (conflicts-- > 0) return { data: [], error: null };
             state = row.value;
@@ -70,7 +74,7 @@ describe('Supabase room transaction', () => {
         store
       )
     );
-  it('uses scalar revision CAS and retries conflicts without exposing uncommitted results', async () => {
+  it('binds revision CAS to the lifecycle and retries without exposing uncommitted results', async () => {
     const mock = client(1);
     const created = await create();
     const action = jest.fn((store) =>
@@ -84,6 +88,10 @@ describe('Supabase room transaction', () => {
     expect(joined.ok).toBe(true);
     expect(action).toHaveBeenCalledTimes(2);
     expect(mock.filters).toContainEqual(['value->>revision', '1']);
+    expect(mock.filters).toContainEqual([
+      'value->>lifecycle',
+      expect.stringMatching(/^[0-9a-f-]{36}$/),
+    ]);
     expect(mock.filters.some(([key]) => key === 'value')).toBe(false);
     const rooms = await roomTransaction((store) => store.listRooms());
     expect(rooms[0].memberCount).toBe(1);
@@ -100,6 +108,31 @@ describe('Supabase room transaction', () => {
     expect(
       await roomTransaction((store) => store.getRoom(created.room?.id || ''))
     ).not.toBeNull();
+  });
+  it('reruns an action when the pre-commit authorization policy changes', async () => {
+    client();
+    const action = jest.fn((store) =>
+      handleRoomAction(
+        {
+          action: 'create',
+          title: 'Film',
+          name: 'Alice',
+          playPath: '/play',
+          episode: 1,
+          persistent: true,
+        },
+        { name: 'Alice', owner: 'alice' },
+        store
+      )
+    );
+    const beforeCommit = jest
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    const created = await roomTransaction(action, { beforeCommit });
+    expect(created.ok).toBe(true);
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(beforeCommit).toHaveBeenCalledTimes(2);
   });
   it('rolls back failed local memory actions too', async () => {
     process.env.NEXT_PUBLIC_STORAGE_TYPE = 'localstorage';
