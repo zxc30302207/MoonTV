@@ -90,6 +90,8 @@ async function main() {
   const base = `http://127.0.0.1:${appPort}`;
   const upstream = `http://127.0.0.1:${upstreamPort}`;
   const password = randomBytes(24).toString('hex');
+  // The loopback-only fixture supplies its own trusted ingress identity.
+  const fixtureIpHeader = 'x-moontv-smoke-client-ip';
   const child = spawn(
     process.execPath,
     [
@@ -109,6 +111,7 @@ async function main() {
         NEXT_PUBLIC_STORAGE_TYPE: 'localstorage',
         PASSWORD: password,
         USERNAME: 'local-smoke-owner',
+        RATE_LIMIT_TRUSTED_IP_HEADER: fixtureIpHeader,
         ALLOW_PRIVATE_NETWORKS: 'true',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -146,7 +149,11 @@ async function main() {
     assert.equal(seen.length, 0, 'Anonymous request must not hit upstream');
     const login = await fetch(`${base}/api/login`, {
       method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json' },
+      headers: {
+        Origin: base,
+        'Content-Type': 'application/json',
+        [fixtureIpHeader]: '192.0.2.45',
+      },
       body: JSON.stringify({ password }),
     });
     assert.equal(
@@ -211,7 +218,7 @@ async function main() {
       }),
     ]);
     const unsafe = await fetch(
-      `${base}/api/image-proxy?url=${encodeURIComponent('file:///etc/passwd')}`,
+      `${base}/api/image-proxy?url=${encodeURIComponent('mailto:fixture@example.test')}`,
       { headers }
     );
     assert.equal(unsafe.status, 400);
