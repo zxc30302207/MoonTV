@@ -499,73 +499,40 @@ export type DoubanCollectionId =
   | 'movie_top250' // 豆瓣電影 Top250
   | 'movie_weekly_best'; // 每周口碑榜
 
-interface DoubanCollectionItem {
-  id: string;
-  title: string;
-  card_subtitle: string;
-  cover_url?: string;
-  pic?: { large?: string; normal?: string };
-  rating?: { value: number } | null;
-  rank?: number;
-}
-
-interface DoubanCollectionResponse {
-  total: number;
-  subject_collection_items: DoubanCollectionItem[];
-}
-
 /**
  * 獲取豆瓣榜單數據（Top250 / 每周口碑榜）。
  *
- * 數據源：rexxar `subject_collection/<id>/items`，條目帶 rank（排名）、
- * cover_url/pic（海報）、rating.value（評分）、card_subtitle（含年份）。
- * 走與推薦接口一致的代理配置。
+ * 改走自家伺服器代理 /api/douban/collection：m.douban.com 的回應
+ * 不帶 Access-Control-Allow-Origin，瀏覽器端直連會被 CORS 擋下，
+ * 因此不能比照其他豆瓣接口在客戶端直接請求（或依賴第三方鏡像）。
  */
 export async function getDoubanCollection(
   collectionId: DoubanCollectionId,
   pageStart = 0,
   pageLimit = 25
 ): Promise<DoubanResult> {
-  const { proxyType, proxyUrl } = getDoubanProxyConfig();
+  const params = new URLSearchParams({
+    id: collectionId,
+    start: pageStart.toString(),
+    limit: pageLimit.toString(),
+  });
 
-  const useTencentCDN = proxyType === 'cmliussss-cdn-tencent';
-  const useAliCDN = proxyType === 'cmliussss-cdn-ali';
-  const baseUrl = useTencentCDN
-    ? `https://m.douban.cmliussss.net/rexxar/api/v2/subject_collection/${collectionId}/items`
-    : useAliCDN
-    ? `https://m.douban.cmliussss.com/rexxar/api/v2/subject_collection/${collectionId}/items`
-    : `https://m.douban.com/rexxar/api/v2/subject_collection/${collectionId}/items`;
-
-  const proxy =
-    proxyType === 'cors-proxy-zwei'
-      ? 'https://ciao-cors.is-an.org/'
-      : proxyType === 'custom'
-      ? proxyUrl
-      : '';
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
 
   try {
-    const response = await fetchWithTimeout(
-      `${baseUrl}?start=${pageStart}&count=${pageLimit}`,
-      useTencentCDN || useAliCDN ? '' : proxy
-    );
+    const response = await fetch(`/api/douban/collection?${params}`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
     if (!response.ok) {
       throw new Error(`HTTP error! Status: ${response.status}`);
     }
-
-    const data = (await response.json()) as DoubanCollectionResponse;
-    const list: DoubanItem[] = (data.subject_collection_items || []).map(
-      (item) => ({
-        id: item.id,
-        title: item.title,
-        poster: item.cover_url || item.pic?.large || item.pic?.normal || '',
-        rate: item.rating?.value ? item.rating.value.toFixed(1) : '',
-        year: item.card_subtitle?.match(/(\d{4})/)?.[1] || '',
-      })
-    );
-
-    return { code: 200, message: '獲取成功', list };
+    return (await response.json()) as DoubanResult;
   } catch (error) {
     throw new Error(`獲取豆瓣榜單失敗: ${(error as Error).message}`);
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
