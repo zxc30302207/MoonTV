@@ -84,3 +84,19 @@ export function matchesSearchTitle(
     (!isYearOnlyQuery && fullTitle.includes(mainQuery))
   );
 }
+
+/**
+ * 最寬鬆的片名比對（僅供播放匹配最後手段）：去除系列編號、連接詞與間隔符後，
+ * 主標題相等或互相包含即視為同片。例：「哈利波特与火焰杯」↔「哈利波特4火焰杯(普通话版)」、
+ * 「哈利·波特与魔法石」↔「哈利波特1魔法石」。
+ */
+export function matchesLooseSearchTitle(title: string, query: string): boolean {
+  const loose = (value: string) =>
+    normalizeTitle(getMainTitle(value) || value)
+      .replace(/[\d]/g, '')
+      .replace(/[与與·・:：\-—]/g, '');
+  const t = loose(title);
+  const q = loose(query);
+  if (!t || !q) return false;
+  return t === q || t.includes(q) || q.includes(t);
+}
