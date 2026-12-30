@@ -56,7 +56,7 @@ import {
   getWarmupConcurrency,
   shouldThrottlePrefetch,
 } from '@/lib/prefetch-scheduler';
-import { matchesFullSearchTitle } from '@/lib/search-title';
+import { matchesFullSearchTitle, matchesSearchTitle } from '@/lib/search-title';
 import {
   type SourceProbeResult,
   type VideoProbeInfo,
@@ -1144,16 +1144,30 @@ export function usePlayEngine() {
                       result.id === currentId
                     )
                       return true;
-                    return (
-                      matchesFullSearchTitle(result.title, query) &&
-                      (!targetYear ||
-                        result.year.toLowerCase() ===
-                          targetYear.toLowerCase()) &&
-                      (!searchType ||
-                        (searchType === 'tv' && result.episodes.length > 1) ||
-                        (searchType === 'movie' &&
-                          result.episodes.length === 1))
+                    const exactTitle = matchesFullSearchTitle(
+                      result.title,
+                      query
                     );
+                    // 主標題相同但版本註記/年份/集數型態不同時仍接受，
+                    // 避免豆瓣/Bangumi 條目點進來找不到可播放結果；
+                    // 使用者可在換源清單自行切換。
+                    const mainTitle = matchesSearchTitle(
+                      result.title,
+                      query,
+                      true
+                    );
+                    if (!exactTitle && !mainTitle) return false;
+                    const yearMatches =
+                      !targetYear ||
+                      !result.year ||
+                      result.year.toLowerCase() === targetYear.toLowerCase();
+                    const typeMatches =
+                      !searchType ||
+                      (searchType === 'tv' && result.episodes.length > 1) ||
+                      (searchType === 'movie' && result.episodes.length === 1);
+                    return exactTitle
+                      ? yearMatches && typeMatches
+                      : yearMatches || typeMatches;
                   });
                 if (results.length) {
                   addResults(results);
