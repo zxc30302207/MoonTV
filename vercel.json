@@ -20,5 +20,8 @@
     "deploymentEnabled": {
       "review/maintenance-integration": false
     }
-  }
+  },
+  "regions": [
+    "hnd1"
+  ]
 }
