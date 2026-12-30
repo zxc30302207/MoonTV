@@ -175,14 +175,6 @@ export async function fetchDoubanCategories(
       list: list,
     };
   } catch (error) {
-    // 觸發全局錯誤提示
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('globalError', {
-          detail: { message: '獲取豆瓣分類數據失敗' },
-        })
-      );
-    }
     throw new Error(`獲取豆瓣分類數據失敗: ${(error as Error).message}`);
   }
 }
@@ -195,27 +187,42 @@ export async function getDoubanCategories(
 ): Promise<DoubanResult> {
   const { kind, category, type, pageLimit = 20, pageStart = 0 } = params;
   const { proxyType, proxyUrl } = getDoubanProxyConfig();
+  const fetchFromServer = async (): Promise<DoubanResult> => {
+    const response = await fetch(
+      `/api/douban/categories?kind=${kind}&category=${encodeURIComponent(
+        category
+      )}&type=${encodeURIComponent(type)}&limit=${pageLimit}&start=${pageStart}`
+    );
+    return response.json();
+  };
+  // 客戶端代理（第三方鏡像/CORS proxy）失效時自動改走自家伺服器代理，
+  // 避免使用者舊的代理設定讓首頁熱門區塊整片空白。
+  const withServerFallback = async (
+    request: Promise<DoubanResult>
+  ): Promise<DoubanResult> => {
+    try {
+      const result = await request;
+      if (result?.code === 200) return result;
+      throw new Error(result?.message || '豆瓣分類數據異常');
+    } catch {
+      return fetchFromServer();
+    }
+  };
   switch (proxyType) {
     case 'cors-proxy-zwei':
-      return fetchDoubanCategories(params, 'https://ciao-cors.is-an.org/');
+      return withServerFallback(
+        fetchDoubanCategories(params, 'https://ciao-cors.is-an.org/')
+      );
     case 'cmliussss-cdn-tencent':
-      return fetchDoubanCategories(params, '', true, false);
+      return withServerFallback(fetchDoubanCategories(params, '', true, false));
     case 'cmliussss-cdn-ali':
-      return fetchDoubanCategories(params, '', false, true);
+      return withServerFallback(fetchDoubanCategories(params, '', false, true));
 
     case 'custom':
-      return fetchDoubanCategories(params, proxyUrl);
+      return withServerFallback(fetchDoubanCategories(params, proxyUrl));
     case 'direct':
     default:
-      const response = await fetch(
-        `/api/douban/categories?kind=${kind}&category=${encodeURIComponent(
-          category
-        )}&type=${encodeURIComponent(
-          type
-        )}&limit=${pageLimit}&start=${pageStart}`
-      );
-
-      return response.json();
+      return fetchFromServer();
   }
 }
 
@@ -231,25 +238,40 @@ export async function getDoubanList(
 ): Promise<DoubanResult> {
   const { tag, type, pageLimit = 20, pageStart = 0 } = params;
   const { proxyType, proxyUrl } = getDoubanProxyConfig();
+  const fetchFromServer = async (): Promise<DoubanResult> => {
+    const response = await fetch(
+      `/api/douban?tag=${encodeURIComponent(
+        tag
+      )}&type=${type}&pageSize=${pageLimit}&pageStart=${pageStart}`
+    );
+    return response.json();
+  };
+  const withServerFallback = async (
+    request: Promise<DoubanResult>
+  ): Promise<DoubanResult> => {
+    try {
+      const result = await request;
+      if (result?.code === 200) return result;
+      throw new Error(result?.message || '豆瓣列表數據異常');
+    } catch {
+      return fetchFromServer();
+    }
+  };
   switch (proxyType) {
     case 'cors-proxy-zwei':
-      return fetchDoubanList(params, 'https://ciao-cors.is-an.org/');
+      return withServerFallback(
+        fetchDoubanList(params, 'https://ciao-cors.is-an.org/')
+      );
     case 'cmliussss-cdn-tencent':
-      return fetchDoubanList(params, '', true, false);
+      return withServerFallback(fetchDoubanList(params, '', true, false));
     case 'cmliussss-cdn-ali':
-      return fetchDoubanList(params, '', false, true);
+      return withServerFallback(fetchDoubanList(params, '', false, true));
 
     case 'custom':
-      return fetchDoubanList(params, proxyUrl);
+      return withServerFallback(fetchDoubanList(params, proxyUrl));
     case 'direct':
     default:
-      const response = await fetch(
-        `/api/douban?tag=${encodeURIComponent(
-          tag
-        )}&type=${type}&pageSize=${pageLimit}&pageStart=${pageStart}`
-      );
-
-      return response.json();
+      return fetchFromServer();
   }
 }
 
@@ -353,33 +375,46 @@ export async function getDoubanRecommends(
     sort,
   } = params;
   const { proxyType, proxyUrl } = getDoubanProxyConfig();
+  const fetchFromServer = async (): Promise<DoubanResult> => {
+    const response = await fetch(
+      `/api/douban/recommends?kind=${kind}&limit=${pageLimit}&start=${pageStart}&category=${encodeURIComponent(
+        category || ''
+      )}&format=${encodeURIComponent(format || '')}&region=${encodeURIComponent(
+        region || ''
+      )}&year=${encodeURIComponent(year || '')}&platform=${encodeURIComponent(
+        platform || ''
+      )}&sort=${encodeURIComponent(sort || '')}&label=${encodeURIComponent(
+        label || ''
+      )}`
+    );
+    return response.json();
+  };
+  const withServerFallback = async (
+    request: Promise<DoubanResult>
+  ): Promise<DoubanResult> => {
+    try {
+      const result = await request;
+      if (result?.code === 200) return result;
+      throw new Error(result?.message || '豆瓣推薦數據異常');
+    } catch {
+      return fetchFromServer();
+    }
+  };
   switch (proxyType) {
     case 'cors-proxy-zwei':
-      return fetchDoubanRecommends(params, 'https://ciao-cors.is-an.org/');
+      return withServerFallback(
+        fetchDoubanRecommends(params, 'https://ciao-cors.is-an.org/')
+      );
     case 'cmliussss-cdn-tencent':
-      return fetchDoubanRecommends(params, '', true, false);
+      return withServerFallback(fetchDoubanRecommends(params, '', true, false));
     case 'cmliussss-cdn-ali':
-      return fetchDoubanRecommends(params, '', false, true);
+      return withServerFallback(fetchDoubanRecommends(params, '', false, true));
 
     case 'custom':
-      return fetchDoubanRecommends(params, proxyUrl);
+      return withServerFallback(fetchDoubanRecommends(params, proxyUrl));
     case 'direct':
     default:
-      const response = await fetch(
-        `/api/douban/recommends?kind=${kind}&limit=${pageLimit}&start=${pageStart}&category=${encodeURIComponent(
-          category || ''
-        )}&format=${encodeURIComponent(
-          format || ''
-        )}&region=${encodeURIComponent(region || '')}&year=${encodeURIComponent(
-          year || ''
-        )}&platform=${encodeURIComponent(
-          platform || ''
-        )}&sort=${encodeURIComponent(sort || '')}&label=${encodeURIComponent(
-          label || ''
-        )}`
-      );
-
-      return response.json();
+      return fetchFromServer();
   }
 }
 
