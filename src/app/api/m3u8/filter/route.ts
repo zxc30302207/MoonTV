@@ -96,6 +96,8 @@ export async function GET(request: NextRequest) {
 
     // Separate audio/subtitle tracks may identify breaks differently. Preserve
     // every rendition's timeline until a shared removal map is available.
+    // proxy=1：分片/金鑰也經站內代理，繞過封鎖瀏覽器直連的播放 CDN。
+    const proxySegments = request.nextUrl.searchParams.get('proxy') === '1';
     const preserveTimeline =
       request.nextUrl.searchParams.get('preserve') === '1' ||
       (content.match(/^#EXT-X-STREAM-INF:/gm)?.length || 0) > 1 ||
@@ -115,6 +117,7 @@ export async function GET(request: NextRequest) {
             forcePlaylistUris: true,
             playlistUrisUseFilter: true,
             preserveTimeline,
+            proxySegments,
           }),
           droppedSegments: 0,
           droppedDuration: 0,
@@ -162,6 +165,7 @@ function rewriteFilteredMediaPlaylist(
     allowPrivateNetworks: boolean;
     allowedHosts?: string[];
     preserveTimeline?: boolean;
+    proxySegments?: boolean;
   }
 ): { content: string; droppedSegments: number; droppedDuration: number } {
   const filtered = options.preserveTimeline
@@ -185,6 +189,7 @@ function rewritePlaylistUris(
     allowPrivateNetworks: boolean;
     allowedHosts?: string[];
     preserveTimeline?: boolean;
+    proxySegments?: boolean;
     forcePlaylistUris: boolean;
     playlistUrisUseFilter: boolean;
   }
@@ -202,6 +207,7 @@ function rewritePlaylistLine(
     allowPrivateNetworks: boolean;
     allowedHosts?: string[];
     preserveTimeline?: boolean;
+    proxySegments?: boolean;
     forcePlaylistUris: boolean;
     playlistUrisUseFilter: boolean;
   }
@@ -236,6 +242,7 @@ function rewriteUri(
     allowPrivateNetworks: boolean;
     allowedHosts?: string[];
     preserveTimeline?: boolean;
+    proxySegments?: boolean;
     forcePlaylistUris: boolean;
     playlistUrisUseFilter: boolean;
   }
@@ -252,7 +259,11 @@ function rewriteUri(
   ) {
     return `/api/m3u8/filter?url=${encodeURIComponent(absoluteUrl)}${
       options.preserveTimeline ? '&preserve=1' : ''
-    }`;
+    }${options.proxySegments ? '&proxy=1' : ''}`;
+  }
+
+  if (options.proxySegments) {
+    return `/api/m3u8?url=${encodeURIComponent(absoluteUrl)}`;
   }
 
   return absoluteUrl;
