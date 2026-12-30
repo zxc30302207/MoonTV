@@ -56,7 +56,11 @@ import {
   getWarmupConcurrency,
   shouldThrottlePrefetch,
 } from '@/lib/prefetch-scheduler';
-import { matchesFullSearchTitle, matchesSearchTitle } from '@/lib/search-title';
+import {
+  matchesFullSearchTitle,
+  matchesLooseSearchTitle,
+  matchesSearchTitle,
+} from '@/lib/search-title';
 import {
   type SourceProbeResult,
   type VideoProbeInfo,
@@ -1157,7 +1161,12 @@ export function usePlayEngine() {
                       query,
                       true
                     );
-                    if (!exactTitle && !mainTitle) return false;
+                    const looseTitle = matchesLooseSearchTitle(
+                      result.title,
+                      query
+                    );
+                    if (!exactTitle && !mainTitle && !looseTitle) return false;
+                    if (looseTitle && !exactTitle && !mainTitle) return true;
                     const yearMatches =
                       !targetYear ||
                       !result.year ||

@@ -1,4 +1,5 @@
 import {
+  matchesLooseSearchTitle,
   getFallbackSearchQuery,
   matchesFullSearchTitle,
   matchesSearchTitle,
@@ -50,5 +51,17 @@ describe('4.7 title relevance with custom Chinese normalization', () => {
     expect(getFallbackSearchQuery('三體（電視動畫完整版）')).toBe('三體');
     expect(matchesFullSearchTitle('三体（2024）', '三體（2025）')).toBe(false);
     expect(matchesFullSearchTitle('三体（完整版）', '三體')).toBe(false);
+  });
+});
+
+describe('loose playback title matching', () => {
+  it('matches series numbering and connector variants', () => {
+    expect(
+      matchesLooseSearchTitle('哈利波特4火焰杯(普通话版)', '哈利波特与火焰杯')
+    ).toBe(true);
+    expect(
+      matchesLooseSearchTitle('哈利波特6混血王子的背叛', '哈利·波特与混血王子')
+    ).toBe(true);
+    expect(matchesLooseSearchTitle('尋秦記', '哈利波特与火焰杯')).toBe(false);
   });
 });
