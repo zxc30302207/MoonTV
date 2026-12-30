@@ -2884,12 +2884,28 @@ export function usePlayEngine() {
             );
 
             // 分片加載成功（含命中本項目的片段緩存）即視為鏈路仍在推進
+            let fragLoaded = false;
+            let fragErrorCount = 0;
             hls.on(Hls.Events.FRAG_LOADED, function () {
+              fragLoaded = true;
               recovery.markHealthy();
             });
 
             hls.on(Hls.Events.ERROR, function (event: any, data: any) {
               if (!data?.fatal) {
+                // 清單能載入但分片持續失敗時不會觸發致命錯誤，播放器只會
+                // 無限轉圈（實測哈利波特：時長已顯示、進度永遠 00:00）。
+                // 累計 3 次分片錯誤且尚無任何分片成功 → 升級為換源流程。
+                if (data?.details === 'fragLoadError' && !fragLoaded) {
+                  fragErrorCount += 1;
+                  if (fragErrorCount >= 3) {
+                    console.error('分片持續加載失敗，升級為自動換源');
+                    recovery.dispose();
+                    hls.destroy();
+                    void autoSwitchSource('分片加載失敗');
+                    return;
+                  }
+                }
                 // MSE 配額不足時同時縮小時間與位元組預算，不主動 flush 播放中緩衝。
                 if (data?.details === 'bufferFullError') {
                   // 记录降级，避免后续换档时 syncHlsBufferBudget 把上限又放宽
