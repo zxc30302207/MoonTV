@@ -701,7 +701,6 @@ export function usePlayEngine() {
   >(null);
   /** 本集內已經嘗試過的源（`source:id`），防止自動換源來回橫跳 */
   const triedSourcesRef = useRef<Set<string>>(new Set());
-  const proxiedUrlsRef = useRef<Set<string>>(new Set());
   /** 本集內已自動換源次數 */
   const autoSwitchCountRef = useRef<number>(0);
   /** 當前期望的畫質高度，null 表示自動 */
@@ -930,7 +929,15 @@ export function usePlayEngine() {
   };
 
   const getPlaybackUrl = (url: string, enableBlockAd: boolean) => {
-    if (!enableBlockAd || !isDirectM3U8Url(url)) return url;
+    if (!isDirectM3U8Url(url)) return url;
+    // 直連失敗後以 proxy=1 重新載入頁面：從一開始就走站內全代理。
+    const forceProxy =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('proxy') === '1';
+    if (forceProxy) {
+      return `/api/m3u8/filter?url=${encodeURIComponent(url)}&proxy=1`;
+    }
+    if (!enableBlockAd) return url;
     return `/api/m3u8/filter?url=${encodeURIComponent(url)}`;
   };
 
@@ -2924,21 +2931,22 @@ export function usePlayEngine() {
                   // 直連 CDN 被封鎖時，先改走站內全代理（清單+分片）重試同一來源，
                   // 仍失敗才換源。哈利波特等僅有封鎖型 CDN 的片源靠此播放。
                   const rawUrl = currentVideoUrlRef.current;
-                  if (
-                    rawUrl &&
-                    !proxiedUrlsRef.current.has(rawUrl) &&
-                    artPlayerRef.current
-                  ) {
-                    proxiedUrlsRef.current.add(rawUrl);
+                  const alreadyProxied =
+                    typeof window !== 'undefined' &&
+                    new URLSearchParams(window.location.search).get('proxy') ===
+                      '1';
+                  if (rawUrl && !alreadyProxied) {
+                    // 直接以 proxy=1 重載頁面，讓播放器從頭走站內全代理；
+                    // 執行期 switch 不會重建 HLS 管線，實測無法生效。
                     console.warn(
-                      'HLS 直連失敗，改走站內代理重試:',
+                      'HLS 直連失敗，改走站內代理重載:',
                       decision.reason
                     );
                     recovery.dispose();
                     hls.destroy();
-                    artPlayerRef.current.switch = `/api/m3u8/filter?url=${encodeURIComponent(
-                      rawUrl
-                    )}&proxy=1`;
+                    const reloadUrl = new URL(window.location.href);
+                    reloadUrl.searchParams.set('proxy', '1');
+                    window.location.replace(reloadUrl.toString());
                     break;
                   }
                   console.error('HLS 錯誤無法恢復，准備換源:', decision.reason);
