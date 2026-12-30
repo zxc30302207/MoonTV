@@ -57,6 +57,7 @@ import {
   shouldThrottlePrefetch,
 } from '@/lib/prefetch-scheduler';
 import {
+  getFallbackSearchQuery,
   matchesFullSearchTitle,
   matchesLooseSearchTitle,
   matchesSearchTitle,
@@ -1343,6 +1344,29 @@ export function usePlayEngine() {
       ]);
       if (!current()) return;
       detailData ||= allResults[0];
+      // 來源站搜尋對完整片名常常零結果（例：豆瓣「哈利波特与火焰杯」，
+      // 來源站只收「火焰杯」或主標題）。依序以主標題、連接詞切分的
+      // 首/尾片段重搜，直到找到可播放結果。
+      if (!detailData) {
+        const baseQuery = (videoTitle || searchTitle || '').trim();
+        const fragments = baseQuery
+          .split(/[与與·・:：]/)
+          .map((part) => part.trim())
+          .filter(Boolean);
+        const variants = [
+          getFallbackSearchQuery(baseQuery),
+          ...fragments.slice(1),
+          fragments[0],
+        ].filter(
+          (value, index, list): value is string =>
+            !!value && value !== baseQuery && list.indexOf(value) === index
+        );
+        for (const variant of variants) {
+          if (!current() || detailData) break;
+          await fetchSourcesData(variant, acceptResults);
+          detailData ||= allResults[0];
+        }
+      }
       if (!detailData) {
         setError('未找到可播放的匹配結果，請重試或切換片源。');
         setLoading(false);
