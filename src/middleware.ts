@@ -120,6 +120,7 @@ function shouldSkipAuth(pathname: string): boolean {
     '/api/tvbox/categories',
     '/api/douban/comments',
     '/api/douban/recommends',
+    '/api/douban/collection',
   ];
 
   return skipPaths.some((path) => pathname.startsWith(path));
