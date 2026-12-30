@@ -106,6 +106,8 @@ export const REMOVED_SOURCE_KEYS = new Set([
   'wwzy',
   'wwzyapi',
   'xiaomaomi',
+  // 貓眼資源源站持續回 HTTP 500（2026-12-30 實測），先移除避免拖慢搜尋
+  'maoyan',
 ]);
 
 function isRemovedSourceKey(key: string): boolean {
