@@ -8,6 +8,7 @@ import { getStorage } from '@/lib/db';
 import { AdminConfig } from './admin.types';
 import {
   cloneConfigSnapshot,
+  ConfigConflictError,
   getConfigSnapshot,
   markConfigSnapshot,
 } from './config-snapshot';
@@ -105,8 +106,6 @@ export const REMOVED_SOURCE_KEYS = new Set([
   'wwzy',
   'wwzyapi',
   'xiaomaomi',
-  // 貓眼資源源站持續回 HTTP 500（2026-12-30 實測），先移除避免拖慢搜尋
-  'maoyan',
 ]);
 
 function isRemovedSourceKey(key: string): boolean {
@@ -861,7 +860,21 @@ export async function getConfig(): Promise<AdminConfig> {
       });
     }
     if (shouldPersistAdminConfig && storage) {
-      await storage.setAdminConfig(adminConfig);
+      // 建置期 prerender 不寫回設定，避免多個 build worker 併發寫入衝突
+      // 導致 build 失敗；執行期第一次請求會完成寫回。
+      const isBuildPhase =
+        process.env.NEXT_PHASE === 'phase-production-build';
+      if (!isBuildPhase) {
+        try {
+          await storage.setAdminConfig(adminConfig);
+        } catch (error) {
+          // 併發請求已先寫回新版設定時，本次讀取的記憶體版本仍可使用，
+          // 不應讓讀取路徑因寫回衝突而失敗。
+          if (!(error instanceof ConfigConflictError)) {
+            throw error;
+          }
+        }
+      }
     }
     cachedConfig = adminConfig;
   } else {
