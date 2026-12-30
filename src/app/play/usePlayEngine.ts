@@ -1885,11 +1885,23 @@ export function usePlayEngine() {
    *
    * 只讀 ref，因此可以被注冊在任意時刻的回調安全調用。
    */
-  const autoSwitchSource = (reason: string) => {
+  const autoSwitchSource = async (reason: string) => {
     const currentKey = `${currentSourceRef.current}:${currentIdRef.current}`;
     triedSourcesRef.current.add(currentKey);
 
+    // 所有來源都直連失敗時的最後手段：以全代理模式重載當前來源。
+    const reloadWithProxy = (): boolean => {
+      if (typeof window === 'undefined') return false;
+      if (new URLSearchParams(window.location.search).get('proxy') === '1')
+        return false;
+      const reloadUrl = new URL(window.location.href);
+      reloadUrl.searchParams.set('proxy', '1');
+      window.location.replace(reloadUrl.toString());
+      return true;
+    };
+
     if (autoSwitchCountRef.current >= MAX_AUTO_SOURCE_SWITCHES) {
+      if (reloadWithProxy()) return;
       setError(
         `播放失敗：${reason}。已自動嘗試 ${autoSwitchCountRef.current} 個片源仍未成功，請手動切換片源`
       );
@@ -1897,16 +1909,29 @@ export function usePlayEngine() {
     }
 
     const episodeIndex = currentEpisodeIndexRef.current;
-    const candidate = availableSourcesRef.current.find((item) => {
+    const untried = availableSourcesRef.current.filter((item) => {
       const key = `${item.source}:${item.id}`;
       if (triedSourcesRef.current.has(key)) return false;
       if (!item.episodes || item.episodes.length === 0) return false;
       return isDirectM3U8Url(item.episodes[episodeIndex]);
     });
 
-    if (!candidate) {
+    if (!untried.length) {
+      if (reloadWithProxy()) return;
       setError(`播放失敗：${reason}。已無可用備用片源，請手動選擇`);
       return;
+    }
+
+    // 先探測未試來源的可用性，優先切到探測成功的來源，
+    // 避免依序撞上多個被封鎖的 CDN（例：哈利波特豪华→速博→新浪全滅，
+    // 如意其實可用）。探測全失敗時退回第一個未試來源。
+    let candidate = untried[0];
+    if (untried.length > 1) {
+      try {
+        candidate = await preferBestSource(untried);
+      } catch {
+        candidate = untried[0];
+      }
     }
 
     autoSwitchCountRef.current += 1;
@@ -2928,31 +2953,12 @@ export function usePlayEngine() {
                   break;
                 }
                 case 'switch-source': {
-                  // 直連 CDN 被封鎖時，先改走站內全代理（清單+分片）重試同一來源，
-                  // 仍失敗才換源。哈利波特等僅有封鎖型 CDN 的片源靠此播放。
-                  const rawUrl = currentVideoUrlRef.current;
-                  const alreadyProxied =
-                    typeof window !== 'undefined' &&
-                    new URLSearchParams(window.location.search).get('proxy') ===
-                      '1';
-                  if (rawUrl && !alreadyProxied) {
-                    // 直接以 proxy=1 重載頁面，讓播放器從頭走站內全代理；
-                    // 執行期 switch 不會重建 HLS 管線，實測無法生效。
-                    console.warn(
-                      'HLS 直連失敗，改走站內代理重載:',
-                      decision.reason
-                    );
-                    recovery.dispose();
-                    hls.destroy();
-                    const reloadUrl = new URL(window.location.href);
-                    reloadUrl.searchParams.set('proxy', '1');
-                    window.location.replace(reloadUrl.toString());
-                    break;
-                  }
+                  // 先探測式換源（autoSwitchSource 內部優先選探測成功的來源），
+                  // 全部來源直連失敗時才以全代理模式重載（其內部處理）。
                   console.error('HLS 錯誤無法恢復，准備換源:', decision.reason);
                   recovery.dispose();
                   hls.destroy();
-                  autoSwitchSource(decision.reason);
+                  void autoSwitchSource(decision.reason);
                   break;
                 }
                 default:
